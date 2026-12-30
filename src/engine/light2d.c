@@ -36,6 +36,7 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
     rr_uniform *u;
     rr_cmd *d;
     uint32_t light_off = 0, shadow_off = 0, rect_off = 0, k;
+    int has_rift_lens = 0;
 
     if (L->light_count) {
         light_off = eng_scene_data_words((size_t)L->light_count * 16);
@@ -43,7 +44,11 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
             const nshvc_point_light *pt = &L->lights[k];
             uint32_t b = light_off + k * 16;
             uint32_t shape = (pt->shape <= NSHVC_LIGHT_AREA) ? (uint32_t)pt->shape : 0u;
-            uint32_t packed_flags = ((uint32_t)pt->flags & 0x0Fu) | (shape << 4);
+            uint32_t packed_flags = ((uint32_t)pt->flags & 0x0Fu) | (shape << 4)
+                                  | (((uint32_t)pt->flags & 0x30u) << 2);
+            if (pt->flags & NSHVC_PLIGHT_RIFT_LENS) {
+                has_rift_lens = 1;
+            }
             float rad = pt->dir_angle * 0.01745329252f;
             float cone = pt->cone_deg > 0.0f ? pt->cone_deg : (shape == NSHVC_LIGHT_AREA ? 70.0f : 45.0f);
             if (cone < 5.0f) cone = 5.0f;
@@ -135,7 +140,8 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
     u->i[3][0] = (int32_t)L->shadow_count;
     u->i[3][1] = 0;
     u->i[3][2] = 0;
-    u->i[3][3] = (L->dir_casts_shadows ? 1 : 0) | (L->debug_guides ? 2 : 0);
+    u->i[3][3] = (L->dir_casts_shadows ? 1 : 0) | (L->debug_guides ? 2 : 0)
+               | (has_rift_lens ? 4 : 0);
     u->i[4][0] = (int32_t)((L->shadow_softness > 0.0f ? L->shadow_softness : 0.45f) * 1000.0f + 0.5f);
     u->i[4][1] = (int32_t)((L->body_shade >= 0.0f ? L->body_shade : 0.50f) * 1000.0f + 0.5f);
     u->i[4][2] = (int32_t)((L->contact_ao >= 0.0f ? L->contact_ao : 0.55f) * 1000.0f + 0.5f);

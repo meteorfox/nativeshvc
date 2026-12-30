@@ -689,7 +689,10 @@ typedef enum nshvc_light_shape {
 enum {
     NSHVC_PLIGHT_FLOOR_UP   = 1u << 0, /* floor-level source: strongly under-lits sprites from below */
     NSHVC_PLIGHT_CORE       = 1u << 1, /* internal bright core sub-light (hidden from debug guides) */
-    NSHVC_PLIGHT_SIGIL_GLOW = 1u << 2  /* LED-style emissive floor rune/sigil radiating accent glow */
+    NSHVC_PLIGHT_SIGIL_GLOW = 1u << 2, /* LED-style emissive floor rune/sigil radiating accent glow */
+    NSHVC_PLIGHT_BG_ONLY    = 1u << 3, /* illuminates background/floor layers only, preserving sprite silhouettes */
+    NSHVC_PLIGHT_RIM_ONLY   = 1u << 4, /* sprite silhouette rim highlight only (zero diffuse or floor spill) */
+    NSHVC_PLIGHT_RIFT_LENS  = 1u << 5  /* spacetime rift: integer-snapped pixel lensing halo + BG3-safe portal light */
 };
 
 typedef struct nshvc_point_light {
@@ -760,18 +763,20 @@ void nshvc_lighting_set(const nshvc_lighting *l);
 
 typedef enum nshvc_particle_shape {
     NSHVC_PARTICLE_SOFT  = 0,   /* soft radial glowing dot / mote */
-    NSHVC_PARTICLE_SPARK = 1    /* velocity-elongated bright spark / streak */
+    NSHVC_PARTICLE_SPARK = 1,   /* velocity-elongated bright spark / streak */
+    NSHVC_PARTICLE_PIXEL = 2    /* exact 1:1 integer-snapped SNES pixel-art block (vx/vy = width/height in dots) */
 } nshvc_particle_shape;
 
 typedef struct nshvc_particle {
-    float x, y;                 /* center in picture dots */
-    float size;                 /* radius in picture dots (0.35..16.0) */
+    float x, y;                 /* center (SOFT/SPARK) or top-left (PIXEL) in picture dots */
+    float size;                 /* radius (SOFT/SPARK) or square side (PIXEL) in picture dots (0.35..16.0) */
     float r, g, b;              /* colour tint */
     float alpha;                /* 0..1 opacity / brightness */
-    float additivity;           /* 0 = alpha blend (dust/spores), 1 = additive glow (embers/sparks) */
-    float vx, vy;               /* optional velocity/direction for elongated sparks */
+    float additivity;           /* 0 = alpha blend, 1 = additive glow */
+    float vx, vy;               /* velocity (SPARK) or optional pixel width/height in dots (PIXEL) */
     uint8_t shape;              /* nshvc_particle_shape */
-    float softness;             /* 0..1 edge softness (<= 0 defaults to 0.65) */
+    uint8_t layer_mask;         /* NSHVC_LIGHT_* bitmask of visible PPU layers this particle may draw over (0 = all) */
+    float softness;             /* 0..1 edge softness (SOFT/SPARK); < 0 enables 2x2 checkerboard dither (PIXEL) */
 } nshvc_particle;
 
 typedef struct nshvc_particles {

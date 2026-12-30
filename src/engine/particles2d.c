@@ -18,7 +18,12 @@ static int particles2d_active(const eng_picture *p)
 
 static int particles2d_needs_who(const eng_picture *p)
 {
-    (void)p;
+    uint32_t k;
+    for (k = 0; k < p->particles.count; k++) {
+        uint8_t lm = p->particles.items[k].layer_mask;
+        if (lm != 0 && (lm & NSHVC_LIGHT_ALL) != NSHVC_LIGHT_ALL)
+            return 1;
+    }
     return 0;
 }
 
@@ -31,8 +36,6 @@ static void particles2d_emit(rr_frame *f, const eng_picture *p,
     uint32_t part_off = 0, rect_off = 0, k;
 
     (void)scene_tex;
-    (void)who_tex;
-    (void)window_res;
 
     if (!P2->count || !P2->items)
         return;
@@ -43,7 +46,10 @@ static void particles2d_emit(rr_frame *f, const eng_picture *p,
         uint32_t b = part_off + k * 12;
         float sz = pt->size > 0.35f ? pt->size : 0.35f;
         if (sz > 16.0f) sz = 16.0f;
-        float soft = pt->softness > 0.0f ? pt->softness : 0.65f;
+        float soft = (pt->shape == NSHVC_PARTICLE_PIXEL)
+                   ? pt->softness
+                   : (pt->softness > 0.0f ? pt->softness : 0.65f);
+        uint32_t lmask = pt->layer_mask ? ((uint32_t)pt->layer_mask & NSHVC_LIGHT_ALL) : NSHVC_LIGHT_ALL;
         pack_f(f, b + 0, pt->x);
         pack_f(f, b + 1, pt->y);
         pack_f(f, b + 2, sz);
@@ -54,7 +60,7 @@ static void particles2d_emit(rr_frame *f, const eng_picture *p,
         pack_f(f, b + 7, pt->additivity);
         pack_f(f, b + 8, pt->vx);
         pack_f(f, b + 9, pt->vy);
-        pack_f(f, b + 10, (float)pt->shape);
+        f->data[b + 10] = ((uint32_t)pt->shape & 0xFFu) | (lmask << 8);
         pack_f(f, b + 11, soft);
     }
 
@@ -72,11 +78,16 @@ static void particles2d_emit(rr_frame *f, const eng_picture *p,
 
     d = eng_scene_draw_instances(P_PARTICLES2D, P2->count, &u);
     d->blend = RR_BLEND_OVER;
+    d->tex[10] = who_tex;
     u->f[5][3] = eng_scene_brightness();
     u->i[0][0] = (int32_t)part_off;
     u->i[0][1] = (int32_t)rect_off;
     u->i[0][2] = (int32_t)P2->clip_rect_count;
     u->i[0][3] = (int32_t)P2->style;
+    u->i[1][0] = window_res;
+    u->i[1][1] = who_tex != 0 ? 1 : 0;
+    u->i[1][2] = 0;
+    u->i[1][3] = 0;
 }
 
 const eng_scene_pass eng_particles2d = {

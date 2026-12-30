@@ -28,8 +28,10 @@ void main()
     vec3 col = vec3(wf(b + 4), wf(b + 5), wf(b + 6));
     float add = clamp(wf(b + 7), 0.0, 1.0);
     vec2 vel = vec2(wf(b + 8), wf(b + 9));
-    float shape = wf(b + 10);
-    float soft = clamp(wf(b + 11), 0.05, 1.0);
+    uint meta_bits = data.w[b + 10];
+    float shape = float(meta_bits & 0xFFu);
+    float lmask = float((meta_bits >> 8) & 0x3Fu);
+    float soft = wf(b + 11);
 
     if (alpha <= 0.001) {
         gl_Position = NOWHERE;
@@ -42,6 +44,24 @@ void main()
         return;
     }
 
+    if (shape > 1.5) {
+        /* Exact 1:1 integer-snapped SNES pixel-art block (zero soft blur or sub-pixel drift). */
+        vec2 p0 = floor(center);
+        vec2 dims = vec2(vel.x > 0.5 ? floor(vel.x + 0.5) : max(1.0, floor(size + 0.5)),
+                         vel.y > 0.5 ? floor(vel.y + 0.5) : max(1.0, floor(size + 0.5)));
+        vec2 c01 = corner(gl_VertexIndex);
+        vec2 p = p0 + c01 * dims;
+        v_uv = c01;
+        v_p = p;
+        v_col = vec4(col, alpha);
+        v_meta = vec4(add, shape, soft, lmask);
+        v_geom = vec4(p0, dims);
+        v_axis = vec2(1.0, 0.0);
+        gl_Position = clip_at(p, 0.0);
+        return;
+    }
+
+    soft = clamp(soft, 0.05, 1.0);
     vec2 q = corner(gl_VertexIndex) * 2.0 - 1.0;
     vec2 ax = vec2(1.0, 0.0);
     vec2 ay = vec2(0.0, 1.0);
@@ -66,7 +86,7 @@ void main()
     v_uv = q * vec2(ex / rx, ey / ry);
     v_p = p;
     v_col = vec4(col, alpha);
-    v_meta = vec4(add, shape, soft, size);
+    v_meta = vec4(add, shape, soft, lmask);
     v_geom = vec4(center, rx, ry);
     v_axis = ax;
     gl_Position = clip_at(p, 0.0);

@@ -270,6 +270,7 @@ void main()
     int shadow_cnt = u.i[3].x;
     bool dir_casts = (u.i[3].w & 1) != 0;
     bool show_guides = (u.i[3].w & 2) != 0;
+    bool has_rift_lens = (u.i[3].w & 4) != 0;
 
     float shadow_softness = clamp(float(u.i[4].x) * 0.001, 0.0, 1.0);
     float body_shade = clamp(float(u.i[4].y) * 0.001, 0.0, 1.0);
@@ -300,6 +301,62 @@ void main()
             v_p.y >= wf(rb + 1) && v_p.y < wf(rb + 3)) {
             in_unlit_ui = true;
             break;
+        }
+    }
+
+    /* 16-bit integer-snapped spacetime lensing ring (NSHVC_PLIGHT_RIFT_LENS):
+       Bends only background tiles (BG1 | BG2 | BACKDROP) in a tight annular band outside
+       the portal rim by 1-3 whole SNES dots at 15 FPS, never touching sprites, BG3 vortex,
+       or UI boxes, and never blurring texels. */
+    vec3 rift_rim_add = vec3(0.0);
+    float rift_rim_darken = 1.0;
+    if (has_rift_lens && !in_unlit_ui && (layer_bit & (1u | 2u | 32u)) != 0u) {
+        vec2 dot_p = floor(v_p) + 0.5;
+        float t15 = floor(time_sec * 15.0) / 15.0;
+        for (int li = 0; li < light_cnt; li++) {
+            int b = light_off + li * 16;
+            int lflags = int(floor(wf(b + 10) + 0.5));
+            if ((lflags & 128) == 0)
+                continue;
+            vec2 lpos = vec2(wf(b + 0), wf(b + 1));
+            float radius = max(wf(b + 2), 0.001);
+            float rim_r = clamp(wf(b + 3), 0.0, radius * 0.99);
+            if (rim_r < 3.0)
+                continue;
+            float band_w = clamp(rim_r * 0.52 + 5.0, 8.5, 20.0);
+            vec2 rel = dot_p - lpos;
+            float d = length(rel);
+            if (d <= rim_r + 0.25 || d >= rim_r + band_w)
+                continue;
+
+            float band_u = (d - rim_r) / band_w;
+            float env = (1.0 - band_u) * (1.0 - band_u);
+            float ang = atan(rel.y, rel.x);
+            float wave = 0.65 + 0.35 * sin(ang * 3.0 - t15 * 5.2 + band_u * 4.5);
+            float max_px = (rim_r > 12.0) ? 3.5 : 2.2;
+            vec2 rdir = rel / max(d, 0.001);
+            vec2 tdir = vec2(-rdir.y, rdir.x);
+            vec2 raw_off = (rdir * 0.78 - tdir * 0.60) * (env * wave * max_px);
+            ivec2 idisp = ivec2(round(raw_off));
+            if (idisp.x != 0 || idisp.y != 0) {
+                uint src_layer = layer_bit_at(last, idisp, step_px);
+                if ((src_layer & (1u | 2u | 32u)) != 0u) {
+                    col = sample_scene_at(last, v_p + vec2(idisp), step_px);
+                }
+            }
+
+            /* Crisp 1-2 dot outer rift boundary compression + 15 FPS cyan/violet shear glints. */
+            if (d < rim_r + 2.4) {
+                float rim_band = (d < rim_r + 1.35) ? 1.0 : 0.45;
+                rift_rim_darken = min(rift_rim_darken, 1.0 - rim_band * ((rim_r > 12.0) ? 0.34 : 0.22));
+                float shear = sin(ang * 5.0 - t15 * 7.5);
+                if (d < rim_r + 1.45 && shear > 0.58) {
+                    vec3 glint_col = (sin(ang * 3.0 + t15 * 4.2) > 0.0)
+                                   ? vec3(0.45, 1.0, 1.0)
+                                   : vec3(0.46, 0.32, 1.0);
+                    rift_rim_add += glint_col * ((rim_r > 12.0) ? 0.62 : 0.36);
+                }
+            }
         }
     }
 
@@ -473,6 +530,15 @@ void main()
             float half_w = max(wf(b + 15), 0.0);
             bool floor_up = (lflags & 1) != 0;
             bool sigil_glow = (lflags & 4) != 0;
+            bool bg_only = (lflags & 8) != 0;
+            bool rim_only = (lflags & 64) != 0;
+            bool rift_lens = (lflags & 128) != 0;
+            if (bg_only && is_sprite)
+                continue;
+            if (rim_only && (!is_sprite || rim_edge <= 0.01))
+                continue;
+            if (rift_lens && (layer_bit & 4u) != 0u)
+                continue;
 
             /* LED-style emissive floor sigil lighting (NSHVC_PLIGHT_SIGIL_GLOW):
                NOT a radial point-light flood. Lights up ONLY the engraved rune strokes like recessed LED strips
@@ -597,9 +663,26 @@ void main()
 
             if (d >= radius)
                 continue;
+            if (rift_lens && is_sprite && d < inner + 2.0)
+                continue;
 
             float t = clamp((d - inner) / max(radius - inner, 0.001), 0.0, 1.0);
             float att = pow(1.0 - t * t, falloff) * shape_mask;
+
+            if (rim_only) {
+                if (d > 0.5) {
+                    vec2 ldir = to_light / d;
+                    float facing = pow(max(dot(rim_normal, ldir), 0.0), 1.65);
+                    float upper_fade = has_body_n ? smoothstep(0.28, 0.88, body_v) : 1.0;
+                    float flick_delta = shimmer - 1.0;
+                    float edge_ripple = 1.0 + 0.26 * flick_delta * sin(pos.x * 0.42 + pos.y * 0.35 + shimmer * 6.2831);
+                    float rim_mod = max(shimmer * edge_ripple, 0.20);
+                    float crisp_edge = pow(rim_edge, 1.75);
+                    vec3 rim_col = mix(lcol, vec3(0.75, 0.90, 1.0), clamp(flick_delta * 0.25, 0.0, 0.22));
+                    rim_add += rim_col * (facing * upper_fade * intensity * att * rim_strength * crisp_edge * 0.62 * rim_mod);
+                }
+                continue;
+            }
 
             /* Cast shadows projected away from this light onto shadow_layers */
             float vis = 1.0;
@@ -660,7 +743,9 @@ void main()
 
             total_light += lcol * (intensity * att * vis * shade);
             float haze_att = is_sprite ? (att * att * att) : (att * att * att * mix(att * att, 1.0, bg_detail));
-            glow_add += lcol * (intensity * haze_att * vis * warmth_lift * 0.12);
+            if (!rift_lens) {
+                glow_add += lcol * (intensity * haze_att * vis * warmth_lift * 0.12);
+            }
             /* Albedo-neutral carved stone reflection for local lights (e.g. warm altar fire kissing cold
                blue-slate stone pillars facing the statue without fogging up empty black void). */
             if (!is_sprite && bg_detail > 0.001 && !floor_up && d > 1.0) {
@@ -736,9 +821,9 @@ void main()
         /* Blend directional & flickering rim reflections after base rolloff so shimmer pops cleanly on edges */
         vec3 rim_term = rim_add * screen_bright;
         lit = lit + rim_term * (1.0 - lit * 0.35);
-        /* Blend LED-style emissive floor runes cleanly in linear light */
-        vec3 fx_term = emissive_add * screen_bright;
-        lit = lit + fx_term * (1.0 - lit * 0.22);
+        /* Blend LED-style emissive floor runes & crisp rift rim shear glints cleanly in linear light */
+        vec3 fx_term = (emissive_add + rift_rim_add) * screen_bright;
+        lit = lit * rift_rim_darken + fx_term * (1.0 - lit * 0.22);
         col = pow(clamp(lit, 0.0, 1.0), vec3(1.0 / 2.2));
 
         /* Subtle 8-bit dither in smooth mode to eliminate banding in dark twilight gradients */
@@ -822,7 +907,7 @@ void main()
             /* Bright normalized marker color so deep orange/blue lights stay vivid as hairlines */
             float lmax = max(max(lcol.r, lcol.g), max(lcol.b, 0.01));
             vec3 mcol = mix(lcol / lmax, vec3(1.0), 0.24);
-            bool is_core_sub = (lflags & 2) != 0;
+            bool is_core_sub = (lflags & (2 | 64)) != 0;
             if (is_core_sub)
                 continue;
 
