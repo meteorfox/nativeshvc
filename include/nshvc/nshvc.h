@@ -752,6 +752,7 @@ typedef struct nshvc_lighting {
     float map_offset_x;         /* world-space terrain scroll X in picture dots (for water shimmer) */
     float map_offset_y;         /* world-space terrain scroll Y in picture dots (for water shimmer) */
     float time_sec;             /* elapsed seconds for subtle animated water shimmer */
+    int8_t shake_x, shake_y;    /* presentation-only integer dot shake offset (HUD/unlit_rects stay fixed) */
 } nshvc_lighting;
 
 /* Sets 2D lighting for this picture (from draw; cleared at the start of each picture). */

@@ -138,8 +138,14 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
     u->i[2][2] = (int32_t)L->light_count;
     u->i[2][3] = (int32_t)shadow_off;
     u->i[3][0] = (int32_t)L->shadow_count;
-    u->i[3][1] = 0;
-    u->i[3][2] = 0;
+    {
+        int32_t sx = (int32_t)L->shake_x;
+        int32_t sy = (int32_t)L->shake_y;
+        if (sx < -6) sx = -6; else if (sx > 6) sx = 6;
+        if (sy < -6) sy = -6; else if (sy > 6) sy = 6;
+        u->i[3][1] = sx;
+        u->i[3][2] = sy;
+    }
     u->i[3][3] = (L->dir_casts_shadows ? 1 : 0) | (L->debug_guides ? 2 : 0)
                | (has_rift_lens ? 4 : 0);
     u->i[4][0] = (int32_t)((L->shadow_softness > 0.0f ? L->shadow_softness : 0.45f) * 1000.0f + 0.5f);

@@ -13,7 +13,7 @@
      i[2].x  : rim_layers bitmask
      i[2].y  : light_offset (word index in data.w), i[2].z : light_count
      i[2].w  : shadow_offset,                       i[3].x : shadow_count
-     i[3].yz : reserved (0)
+     i[3].yz : presentation-only integer dot shake offset (shake_x, shake_y)
      i[3].w  : flags: bit 0 = dir_casts_shadows, bit 1 = debug_guides overlay
      i[4].xyz: shadow_softness, body_shade, contact_ao (fixed-point * 1000)
      i[5].xyzw: float bits for cloud_shadow, cloud_offset_x, cloud_offset_y, water_shimmer
@@ -29,13 +29,17 @@ layout(location = 0) out vec4 o;
 
 float wf(int idx) { return uintBitsToFloat(data.w[idx]); }
 
-vec3 sample_scene(ivec2 last)
+vec3 sample_scene(ivec2 last, ivec2 shake_dot, vec2 step_px)
 {
-    if (u.i[1].x != 0)
-        return texelFetch(tc0, ivec2(gl_FragCoord.xy), 0).rgb;
+    if (u.i[1].x != 0) {
+        ivec2 size = textureSize(tc0, 0);
+        ivec2 p = clamp(ivec2(gl_FragCoord.xy + vec2(shake_dot) * step_px), ivec2(0), size - 1);
+        return texelFetch(tc0, p, 0).rgb;
+    }
+    vec2 t_pos = v_t + vec2(shake_dot);
     ivec2 k;
     vec2 w;
-    sharp(v_t, k, w);
+    sharp(t_pos, k, w);
     if ((w.x == 0.0 || w.x == 1.0) && (w.y == 0.0 || w.y == 1.0))
         return texelFetch(tc0, clamp(k - 1 + ivec2(w), ivec2(0), last), 0).rgb;
     vec3 acc = vec3(0.0);
@@ -190,8 +194,19 @@ float eval_caster_shadow(ivec2 last, vec2 pos, vec2 cpos, float rx, float ry, fl
                          float op, float kind, vec2 sdir, float spread, float softness,
                          int style, int shadow_style, vec2 step_px, uint rim_mask)
 {
-    if (shadow_style == 1 && kind < 0.5)
-        return caster_sprite_shadow(last, pos, cpos, rx, ry, h, shadow_len, op, sdir, spread, softness, style, step_px, rim_mask);
+    if (shadow_style == 1 && kind < 0.5) {
+        /* Near pure horizontal side-light (|sdir.y| -> 0), a flat 2D billboard's oblique projection
+           flips sign across sdir.y = 0. Smoothly cross-fade into the rotation-invariant oval shadow
+           through the horizontal crossing so moving battle lights never snap or break silhouettes. */
+        float sprite_w = smoothstep(0.10, 0.34, abs(sdir.y));
+        float s_spr = (sprite_w > 0.001)
+                    ? caster_sprite_shadow(last, pos, cpos, rx, ry, h, shadow_len, op, sdir, spread, softness, style, step_px, rim_mask)
+                    : 0.0;
+        if (sprite_w >= 0.999)
+            return s_spr;
+        float s_ovl = caster_oval_shadow(pos, cpos, rx, ry, shadow_len, op, sdir, spread, softness, style);
+        return mix(s_ovl, s_spr, sprite_w);
+    }
     return caster_oval_shadow(pos, cpos, rx, ry, shadow_len, op, sdir, spread, softness, style);
 }
 
@@ -225,27 +240,108 @@ float eval_cloud_shadow(vec2 world_p)
     return smoothstep(0.46, 0.84, n);
 }
 
-/* Horizontal sunlit wave sparkles on saturated blue water tiles. */
-float eval_water_shimmer(vec3 c, vec2 world_p, float t, float sun_open)
+/* Detects authentic SNES marine/river water pixels while rejecting royal-blue roofs (low G/B) and pale sky. */
+bool is_water_dot(vec3 c)
 {
-    float blue_dom = c.b - max(c.r * 1.22, c.g * 1.01);
-    float sat = c.b - c.r;
-    float water = smoothstep(0.05, 0.17, blue_dom)
-                * smoothstep(0.16, 0.30, sat)
-                * smoothstep(0.20, 0.36, c.b)
-                * (1.0 - smoothstep(0.64, 0.82, c.r));
-    if (water <= 0.005)
-        return 0.0;
-    /* Align wavelets to horizontal scanline rows so glints read as crisp pixel-art sea sparkles. */
-    vec2 wp = vec2(floor(world_p.x * 0.5) * 2.0 + 0.5, floor(world_p.y) + 0.5);
-    float row_phase = sin(wp.y * 0.47) * 1.65;
-    float w1 = sin(wp.x * 0.28 + row_phase + t * 1.65);
-    float w2 = sin(wp.y * 1.18 - wp.x * 0.11 - t * 1.25);
-    float w3 = sin(wp.x * 0.71 - wp.y * 0.53 + t * 2.55);
-    float crest = max(0.0, 0.44 * w1 + 0.36 * w2 + 0.20 * w3);
-    float glint = pow(crest, 8.5);
-    float gentle = 0.025 * (0.5 + 0.5 * w1 * w2);
-    return water * sun_open * (gentle + glint * 0.95);
+    return (c.b >= 0.24 && c.b <= 0.88)
+        && ((c.b - c.r) >= 0.14)
+        && (c.g >= c.b * 0.44)
+        && (c.g >= c.r + 0.03)
+        && (c.r <= 0.50);
+}
+
+float water_cell_hash(vec2 cell)
+{
+    return fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453123);
+}
+
+/* Classic 16-bit 2-frame stepped specular glints on open water and shorelines.
+   Locked to 1:1 world-space SNES dots at 10 FPS (6 frames per step @ 60 Hz):
+   Frame 0: 1x1 dim sky-cyan pop -> Frame 1: 2x1 crisp white flash (or rare shoreline +) -> Off. */
+vec2 eval_water_glint(ivec2 last, vec3 c, vec2 dot_p, vec2 map_off, vec2 step_px,
+                      float t, float sun_open, float shimmer_amt)
+{
+    if (sun_open < 0.45 || !is_water_dot(c))
+        return vec2(0.0);
+
+    /* Confirm contiguous water body (+ detect adjacent bright shoreline foam/sand bank). */
+    const ivec2 offs[4] = ivec2[4](ivec2(2, 0), ivec2(-2, 0), ivec2(0, 2), ivec2(0, -2));
+    int water_nbrs = 0;
+    int shore_nbrs = 0;
+    for (int k = 0; k < 4; k++) {
+        vec3 nc = sample_scene_at(last, dot_p + vec2(offs[k]), step_px);
+        if (is_water_dot(nc)) {
+            water_nbrs++;
+        } else if (dot(nc, vec3(0.299, 0.587, 0.114)) >= 0.40) {
+            shore_nbrs++;
+        }
+    }
+    if (water_nbrs < 2 && !(water_nbrs >= 1 && shore_nbrs >= 1))
+        return vec2(0.0);
+
+    bool is_shore = (shore_nbrs >= 1);
+
+    /* World-space integer SNES dot grid partitioned into wide staggered 18x14 glint cells
+       so glints stay sparse and serene rather than peppering the ocean. */
+    vec2 wp = floor(dot_p + map_off);
+    float cell_h = 14.0;
+    float cell_w = 18.0;
+    float cy = floor(wp.y / cell_h);
+    float stag = mod(cy, 2.0) * 9.0;
+    float sx = wp.x + stag;
+    float cx = floor(sx / cell_w);
+    int lx = int(floor(sx - cx * cell_w));
+    int ly = int(floor(wp.y - cy * cell_h));
+
+    vec2 cid = vec2(cx, cy);
+    float h0 = water_cell_hash(cid);
+    /* Smooth quadratic density curve driven directly by shimmer_amt (0 = off, ~0.35 = sparse, 1.0 = lively). */
+    float dens_curve = clamp(shimmer_amt, 0.0, 1.0);
+    dens_curve = dens_curve * (0.30 + 0.70 * dens_curve);
+    float density_cap = clamp(dens_curve * (is_shore ? 0.92 : 0.46), 0.0, 0.95);
+    if (h0 > density_cap)
+        return vec2(0.0);
+
+    float h1 = water_cell_hash(cid + vec2(17.3, 9.1));
+    float h2 = water_cell_hash(cid + vec2(41.7, 23.9));
+    float h3 = water_cell_hash(cid + vec2(73.1, 59.3));
+
+    int ax = 3 + int(floor(h1 * 11.0));
+    int ay = 3 + int(floor(h2 * 8.0));
+
+    /* Quantized 10 FPS stepped cycle (6 frames per glint step @ 60 Hz) with long calm pauses. */
+    int tick = int(floor(t * 10.0));
+    float pace = mix(1.45, 0.75, clamp(shimmer_amt, 0.0, 1.0));
+    int period = int(floor((is_shore ? (28.0 + h3 * 22.0) : (42.0 + h3 * 34.0)) * pace));
+    if (period < 12) period = 12;
+    int phase_off = int(floor(h0 * float(period) * 3.0));
+    int ph = (tick + phase_off) % period;
+    if (ph < 0) ph += period;
+
+    float bright_scale = mix(0.62, 1.0, clamp(shimmer_amt, 0.0, 1.0));
+    if (ph == 0) {
+        /* Frame 0: 1x1 step-on dim cyan glint */
+        if (lx == ax && ly == ay)
+            return vec2(0.36 * bright_scale, 0.0);
+    } else if (ph == 1) {
+        /* Frame 1: 2x1 peak specular flash (+ occasional 1-dot vertical wing on shoreline crests) */
+        if ((lx == ax || lx == ax + 1) && ly == ay)
+            return vec2(0.84 * bright_scale, 1.0);
+        if (lx == ax && abs(ly - ay) == 1 && (is_shore ? (h1 < 0.34) : (h1 < 0.08)))
+            return vec2(0.46 * bright_scale, 0.5);
+    }
+    return vec2(0.0);
+}
+
+bool point_in_unlit(vec2 p, int rect_off, int rect_cnt)
+{
+    for (int ri = 0; ri < rect_cnt; ri++) {
+        int rb = rect_off + ri * 4;
+        if (p.x >= wf(rb + 0) && p.x < wf(rb + 2) &&
+            p.y >= wf(rb + 1) && p.y < wf(rb + 3))
+            return true;
+    }
+    return false;
 }
 
 void main()
@@ -255,11 +351,25 @@ void main()
         ? max(abs(vec2(dFdx(gl_FragCoord.x), dFdy(gl_FragCoord.y))) / max(fwidth(v_p), vec2(0.001)), vec2(1.0))
         : vec2(1.0);
 
-    vec3 col = sample_scene(last);
-    uint layer_bit = layer_bit_at(last, ivec2(0), step_px);
-
     int shadow_style = u.i[0].z;
     int rect_off = u.i[0].w;
+    int rect_cnt = u.i[4].w;
+
+    bool in_unlit_ui = point_in_unlit(v_p, rect_off, rect_cnt);
+    ivec2 shake_dot = in_unlit_ui ? ivec2(0) : u.i[3].yz;
+    if (shake_dot.x != 0 || shake_dot.y != 0) {
+        if (point_in_unlit(v_p + vec2(shake_dot), rect_off, rect_cnt)) {
+            if (!point_in_unlit(v_p + vec2(float(shake_dot.x), 0.0), rect_off, rect_cnt))
+                shake_dot.y = 0;
+            else
+                shake_dot = ivec2(0);
+        }
+    }
+    vec2 base_p = v_p + vec2(shake_dot);
+
+    vec3 col = sample_scene(last, shake_dot, step_px);
+    uint layer_bit = layer_bit_at(last, shake_dot, step_px);
+
     int style = u.i[1].y;
     uint lit_mask = uint(u.i[1].z);
     uint shadow_mask = uint(u.i[1].w);
@@ -275,7 +385,6 @@ void main()
     float shadow_softness = clamp(float(u.i[4].x) * 0.001, 0.0, 1.0);
     float body_shade = clamp(float(u.i[4].y) * 0.001, 0.0, 1.0);
     float contact_ao = clamp(float(u.i[4].z) * 0.001, 0.0, 1.0);
-    int rect_cnt = u.i[4].w;
 
     float cloud_shadow_amt = clamp(intBitsToFloat(u.i[5].x), 0.0, 1.0);
     vec2 cloud_offset = vec2(intBitsToFloat(u.i[5].y), intBitsToFloat(u.i[5].z));
@@ -292,17 +401,7 @@ void main()
     vec3 dir_col = u.f[7].xyz;
     float dir_intensity = u.f[7].w;
 
-    vec2 pos = (style == 1) ? (floor(v_p) + 0.5) : v_p;
-
-    bool in_unlit_ui = false;
-    for (int ri = 0; ri < rect_cnt; ri++) {
-        int rb = rect_off + ri * 4;
-        if (v_p.x >= wf(rb + 0) && v_p.x < wf(rb + 2) &&
-            v_p.y >= wf(rb + 1) && v_p.y < wf(rb + 3)) {
-            in_unlit_ui = true;
-            break;
-        }
-    }
+    vec2 pos = (style == 1) ? (floor(base_p) + 0.5) : base_p;
 
     /* 16-bit integer-snapped spacetime lensing ring (NSHVC_PLIGHT_RIFT_LENS):
        Bends only background tiles (BG1 | BG2 | BACKDROP) in a tight annular band outside
@@ -311,7 +410,7 @@ void main()
     vec3 rift_rim_add = vec3(0.0);
     float rift_rim_darken = 1.0;
     if (has_rift_lens && !in_unlit_ui && (layer_bit & (1u | 2u | 32u)) != 0u) {
-        vec2 dot_p = floor(v_p) + 0.5;
+        vec2 dot_p = floor(base_p) + 0.5;
         float t15 = floor(time_sec * 15.0) / 15.0;
         for (int li = 0; li < light_cnt; li++) {
             int b = light_off + li * 16;
@@ -339,9 +438,9 @@ void main()
             vec2 raw_off = (rdir * 0.78 - tdir * 0.60) * (env * wave * max_px);
             ivec2 idisp = ivec2(round(raw_off));
             if (idisp.x != 0 || idisp.y != 0) {
-                uint src_layer = layer_bit_at(last, idisp, step_px);
+                uint src_layer = layer_bit_at(last, idisp + shake_dot, step_px);
                 if ((src_layer & (1u | 2u | 32u)) != 0u) {
-                    col = sample_scene_at(last, v_p + vec2(idisp), step_px);
+                    col = sample_scene_at(last, base_p + vec2(idisp), step_px);
                 }
             }
 
@@ -426,14 +525,14 @@ void main()
             float outside = 0.0;
             for (int k = 0; k < 8; k++) {
                 float w = (k < 4) ? 1.0 : 0.707;
-                if (layer_bit_at(last, offs[k], step_px) != layer_bit) {
+                if (layer_bit_at(last, offs[k] + shake_dot, step_px) != layer_bit) {
                     grad += vec2(offs[k]) * w;
                     outside += w;
                 }
             }
             if (outside < 0.01 && style == 0) {
                 for (int k = 0; k < 4; k++) {
-                    if (layer_bit_at(last, offs[k] * 2, step_px) != layer_bit) {
+                    if (layer_bit_at(last, offs[k] * 2 + shake_dot, step_px) != layer_bit) {
                         grad += vec2(offs[k]) * 0.45;
                         outside += 0.45;
                     }
@@ -705,19 +804,26 @@ void main()
                     }
                     vec2 lc = cpos - sh_orig;
                     float dist_lc = length(lc);
-                    if (dist_lc < 1.5 || dist_lc >= radius * 1.15)
+                    if (dist_lc < 4.0 || dist_lc >= radius * 1.15)
+                        continue;
+
+                    /* Smoothly recede a caster's radial shadow when a light passes directly over their feet
+                       so spell explosions on top of a fighter never whip 180 deg or pop out abruptly. */
+                    float near_fade = smoothstep(5.5, 22.0, dist_lc);
+                    float eff_op = op * near_fade;
+                    if (eff_op <= 0.004)
                         continue;
 
                     vec2 sdir = lc / dist_lc;
                     /* Real point-light perspective: closer casters intercept a wider cone of rays, casting
                        dramatically longer and broader looming shadows; distant casters cast compact shadows. */
-                    float near_ratio = clamp(42.0 / max(dist_lc, 12.0), 0.35, 3.50);
+                    float near_ratio = clamp(42.0 / max(dist_lc, 16.0), 0.35, 2.60);
                     float prox = clamp(1.0 - dist_lc / max(radius, 1.0), 0.0, 1.0);
-                    float shadow_len = h * clamp(0.62 + near_ratio * (0.68 + 0.35 * prox), 0.75, 3.60) * shadow_len_mul;
+                    float shadow_len = h * clamp(0.62 + near_ratio * (0.64 + 0.32 * prox), 0.75, 2.75) * shadow_len_mul;
                     float spread = (lshape == 2)
                                  ? clamp(1.0 + (shadow_len / max(dist_lc + half_w, 18.0)) * 0.32, 1.02, 1.55)
-                                 : clamp(1.0 + (shadow_len / max(dist_lc, 14.0)) * 0.62, 1.12, 2.75);
-                    float s = eval_caster_shadow(last, pos, cpos, rx, ry, h, shadow_len, op, kind,
+                                 : clamp(1.0 + (shadow_len / max(dist_lc, 16.0)) * 0.56, 1.10, 2.15);
+                    float s = eval_caster_shadow(last, pos, cpos, rx, ry, h, shadow_len, eff_op, kind,
                                                  sdir, spread, shadow_softness, style, shadow_style, step_px, rim_mask);
                     vis *= (1.0 - s);
                     pt_sh = max(pt_sh, s);
@@ -804,13 +910,18 @@ void main()
             total_light *= cloud_tint;
         }
 
-        /* Subtle sunlit specular shimmer on overworld sea tiles (dimmed under cloud shadows) */
+        /* Classic 16-bit 2-frame stepped specular glints on sunlit water & shorelines (dimmed under clouds) */
         if (water_shimmer_amt > 0.001 && !is_sprite && (layer_bit & shadow_mask) != 0u) {
             float sun_open = clamp(1.0 - cloud_mask * cloud_shadow_amt * 0.85, 0.12, 1.0);
-            float shim = eval_water_shimmer(col, pos + map_offset, time_sec, sun_open);
-            if (shim > 0.001) {
-                vec3 shim_col = mix(dir_col, vec3(0.92, 0.98, 1.0), 0.32);
-                emissive_add += shim_col * (shim * water_shimmer_amt * 0.28);
+            vec2 glint = eval_water_glint(last, col, floor(base_p) + 0.5, map_offset, step_px,
+                                          time_sec, sun_open, water_shimmer_amt);
+            if (glint.x > 0.001) {
+                vec3 sun_tint = (dir_intensity > 0.05) ? dir_col : vec3(0.85, 0.95, 1.0);
+                vec3 dim_col = mix(vec3(0.55, 0.88, 1.0), sun_tint, 0.24);
+                vec3 peak_col = mix(vec3(0.95, 0.99, 1.0), sun_tint, 0.22);
+                vec3 gcol = mix(dim_col, peak_col, glint.y);
+                float light_gate = clamp(max(total_light.r, max(total_light.g, total_light.b)), 0.25, 1.15);
+                emissive_add += gcol * (glint.x * sun_open * light_gate);
             }
         }
 
