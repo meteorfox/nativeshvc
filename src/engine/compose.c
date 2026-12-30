@@ -3017,6 +3017,7 @@ static void dots_pass(uint32_t k, int v, int wide)
 static const eng_scene_pass *const scene_passes[] = {
 #ifdef NSHVC_LIGHT2D
     &eng_light2d,
+    &eng_particles2d,
 #endif
     NULL
 };
@@ -3031,6 +3032,13 @@ rr_cmd *eng_scene_draw(int program, rr_uniform **u)
     rr_cmd *d = draw(program, u);
     rect_of(*u, 0.0f, 0.0f, (float)P->w, (float)P->h);
     (*u)->f[4][0] = (*u)->f[4][1] = 1.0f;
+    return d;
+}
+
+rr_cmd *eng_scene_draw_instances(int program, uint32_t instances, rr_uniform **u)
+{
+    rr_cmd *d = draw(program, u);
+    d->instances = instances;
     return d;
 }
 
@@ -3083,34 +3091,64 @@ static void dots_picture(void)
         dots_pass(DOTS_SUB, V_SUB, P->w);
     }
     if (nact) {
+        size_t nfull = 0, fi;
+        for (fi = 0; fi < nact; fi++)
+            if (!act[fi]->in_place)
+                nfull++;
         scene_passed = 1;
         if (dots_only) {
             /* Picture shader (e.g. Cathode CRT) consumes DOTS_MAIN at picture dot resolution. */
             int32_t src_tex = RR_TEX_SIDE0 - DOTS_PASS_SRC;
             int32_t who_tex = need_who ? RR_TEX_SIDE0 - DOTS_WHO : 0;
-            size_t i;
+            size_t i = 0, grp = 0;
             dots_pass(DOTS_PASS_SRC, V_MAIN, P->w);
             if (need_who)
                 dots_pass(DOTS_WHO, V_WHO, P->w);
-            for (i = 0; i < nact; i++) {
-                uint32_t dst_layer = (i + 1 == nact) ? DOTS_MAIN : ((i & 1) ? DOTS_PASS_PONG : DOTS_PASS_PING);
-                rr_pass *ps;
-                size_t c;
-                pass_begin(RR_TARGET_SIDE, 0);
-                ps = &F->passes[F->npasses - 1];
-                ps->layer = dst_layer;
-                ps->samples = 1;
-                ps->width = (uint32_t)P->w;
-                ps->height = (uint32_t)P->h;
-                ps->clear[3] = 1.0f;
-                act[i]->emit(F, P, src_tex, who_tex, 0);
-                if (i + 1 == nact)
-                    show_rects();
-                pass_end();
-                ps = &F->passes[F->npasses - 1];
-                for (c = ps->first; c < ps->first + ps->count; c++)
-                    F->cmds[c].space = RR_SPACE_TARGET;
-                src_tex = RR_TEX_SIDE0 - (int32_t)dst_layer;
+            while (i < nact) {
+                size_t j = i + 1;
+                if (!act[i]->in_place) {
+                    while (j < nact && act[j]->in_place)
+                        j++;
+                } else {
+                    while (j < nact && act[j]->in_place)
+                        j++;
+                }
+                {
+                    int last = (j == nact);
+                    uint32_t dst_layer = last ? DOTS_MAIN : ((grp & 1) ? DOTS_PASS_PONG : DOTS_PASS_PING);
+                    rr_pass *ps;
+                    size_t c, k;
+                    pass_begin(RR_TARGET_SIDE, 0);
+                    ps = &F->passes[F->npasses - 1];
+                    ps->layer = dst_layer;
+                    ps->samples = 1;
+                    ps->width = (uint32_t)P->w;
+                    ps->height = (uint32_t)P->h;
+                    ps->clear[3] = 1.0f;
+                    if (act[i]->in_place) {
+                        d = draw(P_IMAGE_DOTS, &u);
+                        rect_of(u, 0.0f, 0.0f, (float)P->w, (float)P->h);
+                        u->f[4][0] = u->f[4][1] = 1.0f;
+                        u->i[0][0] = P->w;
+                        u->i[0][1] = P->h;
+                        d->tex[0] = src_tex;
+                        for (k = i; k < j; k++)
+                            act[k]->emit(F, P, src_tex, who_tex, 0);
+                    } else {
+                        act[i]->emit(F, P, src_tex, who_tex, 0);
+                        for (k = i + 1; k < j; k++)
+                            act[k]->emit(F, P, src_tex, who_tex, 0);
+                    }
+                    if (last)
+                        show_rects();
+                    pass_end();
+                    ps = &F->passes[F->npasses - 1];
+                    for (c = ps->first; c < ps->first + ps->count; c++)
+                        F->cmds[c].space = RR_SPACE_TARGET;
+                    src_tex = RR_TEX_SIDE0 - (int32_t)dst_layer;
+                }
+                i = j;
+                grp++;
             }
             /* Standard window pass (skipped by eng_scene_divert when dots_only is set). */
             pass_begin(RR_TARGET_WINDOW, 0);
@@ -3127,18 +3165,18 @@ static void dots_picture(void)
             return;
         }
         /* Direct presentation: first pass reads dot-res DOTS_MAIN (and DOTS_WHO) at window res;
-           if 2+ passes are active, intermediate passes chain at window resolution via ping/pong. */
+           in-place passes blend directly into the preceding pass's target with zero extra copies. */
         {
             int32_t src_tex = RR_TEX_SIDE0 - DOTS_MAIN;
             int32_t who_dots = need_who ? RR_TEX_SIDE0 - DOTS_WHO : 0;
             int32_t who_win = 0;
-            size_t i;
+            size_t i = 0, grp = 0;
             dots_pass(DOTS_MAIN, V_MAIN, P->w);
             if (need_who)
                 dots_pass(DOTS_WHO, V_WHO, P->w);
-            if (nact > 1) {
+            if (nfull > 1) {
                 for (i = 1; i < nact; i++) {
-                    if (act[i]->needs_who && act[i]->needs_who(P)) {
+                    if (!act[i]->in_place && act[i]->needs_who && act[i]->needs_who(P)) {
                         target_pass(RR_TARGET_SIDE, V_WHO);
                         F->passes[F->npasses - 1].layer = SCENE_PASS_WHO;
                         F->passes[F->npasses - 1].samples = 1;
@@ -3148,27 +3186,52 @@ static void dots_picture(void)
                     }
                 }
             }
-            for (i = 0; i < nact; i++) {
-                int last = (i + 1 == nact);
-                int wres = (i > 0) ? 1 : 0;
-                int32_t who_tex = (i == 0) ? who_dots : who_win;
-                if (last) {
-                    pass_begin(RR_TARGET_WINDOW, 0);
-                    F->passes[F->npasses - 1].clear[3] = 1.0f;
-                    act[i]->emit(F, P, src_tex, who_tex, wres);
-                    show_rects();
-                    overlay_draws();
-                    pass_end();
-                } else {
-                    uint32_t dst_layer = (i & 1) ? SCENE_PASS_PONG : SCENE_PASS_PING;
-                    pass_begin(RR_TARGET_SIDE, 0);
-                    F->passes[F->npasses - 1].layer = dst_layer;
-                    F->passes[F->npasses - 1].samples = 1;
-                    F->passes[F->npasses - 1].clear[3] = 1.0f;
-                    act[i]->emit(F, P, src_tex, who_tex, wres);
-                    pass_end();
-                    src_tex = RR_TEX_SIDE0 - (int32_t)dst_layer;
+            i = 0;
+            while (i < nact) {
+                size_t j = i + 1;
+                while (j < nact && act[j]->in_place)
+                    j++;
+                {
+                    int last = (j == nact);
+                    int wres = (grp > 0) ? 1 : 0;
+                    int32_t who_tex = (grp == 0) ? who_dots : who_win;
+                    size_t k;
+                    if (last) {
+                        pass_begin(RR_TARGET_WINDOW, 0);
+                        F->passes[F->npasses - 1].clear[3] = 1.0f;
+                    } else {
+                        uint32_t dst_layer = (grp & 1) ? SCENE_PASS_PONG : SCENE_PASS_PING;
+                        pass_begin(RR_TARGET_SIDE, 0);
+                        F->passes[F->npasses - 1].layer = dst_layer;
+                        F->passes[F->npasses - 1].samples = 1;
+                        F->passes[F->npasses - 1].clear[3] = 1.0f;
+                    }
+                    if (act[i]->in_place) {
+                        d = draw(P_IMAGE_DOTS, &u);
+                        rect_of(u, 0.0f, 0.0f, (float)P->w, (float)P->h);
+                        u->f[4][0] = u->f[4][1] = 1.0f;
+                        u->i[0][0] = P->w;
+                        u->i[0][1] = P->h;
+                        d->tex[0] = src_tex;
+                        for (k = i; k < j; k++)
+                            act[k]->emit(F, P, src_tex, who_tex, wres);
+                    } else {
+                        act[i]->emit(F, P, src_tex, who_tex, wres);
+                        for (k = i + 1; k < j; k++)
+                            act[k]->emit(F, P, src_tex, who_tex, wres);
+                    }
+                    if (last) {
+                        show_rects();
+                        overlay_draws();
+                        pass_end();
+                    } else {
+                        uint32_t dst_layer = (grp & 1) ? SCENE_PASS_PONG : SCENE_PASS_PING;
+                        pass_end();
+                        src_tex = RR_TEX_SIDE0 - (int32_t)dst_layer;
+                    }
                 }
+                i = j;
+                grp++;
             }
             return;
         }
@@ -3254,41 +3317,77 @@ static void compose_scene(rr_frame *f, const eng_picture *p)
         int need_who = 0;
         size_t nact = collect_scene_passes(act, sizeof act / sizeof act[0], &need_who);
         if (nact) {
-            int32_t src_tex = RR_TEX_SIDE0 - SCENE_PASS_SRC;
-            int32_t who_tex = need_who ? RR_TEX_SIDE0 - SCENE_PASS_WHO : 0;
-            size_t i;
-            scene_passed = 1;
-            target_pass(RR_TARGET_SIDE, V_MAIN);
-            F->passes[F->npasses - 1].layer = SCENE_PASS_SRC;
-            F->passes[F->npasses - 1].samples = (uint32_t)rr_samples();
-            pass_end();
-            if (need_who) {
-                target_pass(RR_TARGET_SIDE, V_WHO);
-                F->passes[F->npasses - 1].layer = SCENE_PASS_WHO;
-                F->passes[F->npasses - 1].samples = 1;
+            size_t nfull = 0, i = 0, grp = 0;
+            for (i = 0; i < nact; i++)
+                if (!act[i]->in_place)
+                    nfull++;
+            if (nfull == 0) {
+                /* Only in-place blend passes active (e.g. particles without lighting): draw straight into window. */
+                target_pass(RR_TARGET_WINDOW, V_MAIN);
+                for (i = 0; i < nact; i++)
+                    act[i]->emit(F, P, 0, 0, 1);
+                show_rects();
+                overlay_draws();
                 pass_end();
+                return;
             }
-            for (i = 0; i < nact; i++) {
-                int last = (i + 1 == nact);
-                if (last) {
-                    pass_begin(RR_TARGET_WINDOW, 0);
-                    F->passes[F->npasses - 1].clear[3] = 1.0f;
-                    act[i]->emit(F, P, src_tex, who_tex, 1);
-                    show_rects();
-                    overlay_draws();
-                    pass_end();
-                } else {
-                    uint32_t dst_layer = (i & 1) ? SCENE_PASS_PONG : SCENE_PASS_PING;
-                    pass_begin(RR_TARGET_SIDE, 0);
-                    F->passes[F->npasses - 1].layer = dst_layer;
+            {
+                int32_t src_tex = RR_TEX_SIDE0 - SCENE_PASS_SRC;
+                int32_t who_tex = need_who ? RR_TEX_SIDE0 - SCENE_PASS_WHO : 0;
+                scene_passed = 1;
+                target_pass(RR_TARGET_SIDE, V_MAIN);
+                F->passes[F->npasses - 1].layer = SCENE_PASS_SRC;
+                F->passes[F->npasses - 1].samples = (uint32_t)rr_samples();
+                pass_end();
+                if (need_who) {
+                    target_pass(RR_TARGET_SIDE, V_WHO);
+                    F->passes[F->npasses - 1].layer = SCENE_PASS_WHO;
                     F->passes[F->npasses - 1].samples = 1;
-                    F->passes[F->npasses - 1].clear[3] = 1.0f;
-                    act[i]->emit(F, P, src_tex, who_tex, 1);
                     pass_end();
-                    src_tex = RR_TEX_SIDE0 - (int32_t)dst_layer;
                 }
+                i = 0;
+                while (i < nact) {
+                    size_t j = i + 1, k;
+                    while (j < nact && act[j]->in_place)
+                        j++;
+                    {
+                        int last = (j == nact);
+                        uint32_t dst_layer = (grp & 1) ? SCENE_PASS_PONG : SCENE_PASS_PING;
+                        if (last) {
+                            pass_begin(RR_TARGET_WINDOW, 0);
+                            F->passes[F->npasses - 1].clear[3] = 1.0f;
+                        } else {
+                            pass_begin(RR_TARGET_SIDE, 0);
+                            F->passes[F->npasses - 1].layer = dst_layer;
+                            F->passes[F->npasses - 1].samples = 1;
+                            F->passes[F->npasses - 1].clear[3] = 1.0f;
+                        }
+                        if (act[i]->in_place) {
+                            rr_uniform *u;
+                            rr_cmd *d = draw(RR_SHOW, &u);
+                            d->space = RR_SPACE_TARGET;
+                            d->tex[0] = src_tex;
+                            for (k = i; k < j; k++)
+                                act[k]->emit(F, P, src_tex, who_tex, 1);
+                        } else {
+                            act[i]->emit(F, P, src_tex, who_tex, 1);
+                            for (k = i + 1; k < j; k++)
+                                act[k]->emit(F, P, src_tex, who_tex, 1);
+                        }
+                        if (last) {
+                            show_rects();
+                            overlay_draws();
+                            pass_end();
+                        } else {
+                            pass_end();
+                            src_tex = RR_TEX_SIDE0 - (int32_t)dst_layer;
+                        }
+                    }
+                    i = j;
+                    grp++;
+                }
+                return;
             }
-            return;
         }
     }
     /* the window itself: the main screen, the black outside the part shown, the overlays */

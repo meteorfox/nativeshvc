@@ -53,7 +53,7 @@ add_library(nshvc STATIC
   src/dsp/resample.c src/dsp/curve.c)
 
 if(NSHVC_LIGHT2D)
-  target_sources(nshvc PRIVATE src/engine/light2d.c)
+  target_sources(nshvc PRIVATE src/engine/light2d.c src/engine/particles2d.c)
   target_compile_definitions(nshvc PUBLIC NSHVC_LIGHT2D)
 endif()
 

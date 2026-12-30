@@ -57,6 +57,9 @@ static nshvc_lighting lighting;
 static nshvc_point_light lights_buf[NSHVC_LIGHTS_MAX];
 static nshvc_shadow_caster shadows_buf[NSHVC_SHADOWS_MAX];
 static nshvc_rect unlit_rects_buf[NSHVC_UNLIT_RECTS_MAX];
+static nshvc_particles particles;
+static nshvc_particle particles_buf[NSHVC_PARTICLES_MAX];
+static nshvc_rect particle_rects_buf[NSHVC_UNLIT_RECTS_MAX];
 #endif
 static uint32_t palette[256];       /* kept between pictures: 15-bit BGR, or ENG_RGB | 0xRRGGBB */
 /* entries 256 on (6.8), as kept, 256 to a page: grown by a write past entry 255, never shrunk; an entry never written is 0
@@ -694,6 +697,29 @@ void nshvc_lighting_set(const nshvc_lighting *l)
         memcpy(unlit_rects_buf, l->unlit_rects, lighting.unlit_rect_count * sizeof *unlit_rects_buf);
     else
         lighting.unlit_rect_count = 0;
+}
+
+void nshvc_particles_set(const nshvc_particles *p)
+{
+    static const char call[] = "nshvc_particles_set";
+    if (!IN_DRAW(call))
+        return;
+    if (!p || !p->count || !p->items) {
+        memset(&particles, 0, sizeof particles);
+        return;
+    }
+    particles = *p;
+    particles.items = particles_buf;
+    particles.clip_rects = particle_rects_buf;
+    if (particles.count > NSHVC_PARTICLES_MAX)
+        particles.count = NSHVC_PARTICLES_MAX;
+    if (particles.clip_rect_count > NSHVC_UNLIT_RECTS_MAX)
+        particles.clip_rect_count = NSHVC_UNLIT_RECTS_MAX;
+    memcpy(particles_buf, p->items, particles.count * sizeof *particles_buf);
+    if (particles.clip_rect_count && p->clip_rects)
+        memcpy(particle_rects_buf, p->clip_rects, particles.clip_rect_count * sizeof *particle_rects_buf);
+    else
+        particles.clip_rect_count = 0;
 }
 #endif
 
@@ -1949,6 +1975,7 @@ static void build(rr_frame *f)
     p.obj_interlace = sprite_interlace;
 #ifdef NSHVC_LIGHT2D
     p.lighting = lighting;
+    p.particles = particles;
 #endif
     compose(f, &p);
 }
@@ -1993,6 +2020,7 @@ void eng_picture_begin(void)
     nplain = 0;
 #ifdef NSHVC_LIGHT2D
     memset(&lighting, 0, sizeof lighting);
+    memset(&particles, 0, sizeof particles);
 #endif
 }
 

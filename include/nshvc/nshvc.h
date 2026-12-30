@@ -753,6 +753,37 @@ typedef struct nshvc_lighting {
 
 /* Sets 2D lighting for this picture (from draw; cleared at the start of each picture). */
 void nshvc_lighting_set(const nshvc_lighting *l);
+
+/* ---- 2D atmospheric particles (optional pre-picture-shader pass, per picture) ------- */
+
+#define NSHVC_PARTICLES_MAX 256
+
+typedef enum nshvc_particle_shape {
+    NSHVC_PARTICLE_SOFT  = 0,   /* soft radial glowing dot / mote */
+    NSHVC_PARTICLE_SPARK = 1    /* velocity-elongated bright spark / streak */
+} nshvc_particle_shape;
+
+typedef struct nshvc_particle {
+    float x, y;                 /* center in picture dots */
+    float size;                 /* radius in picture dots (0.35..16.0) */
+    float r, g, b;              /* colour tint */
+    float alpha;                /* 0..1 opacity / brightness */
+    float additivity;           /* 0 = alpha blend (dust/spores), 1 = additive glow (embers/sparks) */
+    float vx, vy;               /* optional velocity/direction for elongated sparks */
+    uint8_t shape;              /* nshvc_particle_shape */
+    float softness;             /* 0..1 edge softness (<= 0 defaults to 0.65) */
+} nshvc_particle;
+
+typedef struct nshvc_particles {
+    const nshvc_particle *items;
+    uint32_t              count;
+    uint8_t               style;            /* nshvc_light_style: SMOOTH or PIXEL */
+    const nshvc_rect     *clip_rects;       /* optional picture-dot rects where particles are hidden (UI boxes) */
+    uint32_t              clip_rect_count;
+} nshvc_particles;
+
+/* Sets 2D particles for this picture (from draw; cleared at the start of each picture). */
+void nshvc_particles_set(const nshvc_particles *p);
 #endif
 
 #ifdef __cplusplus

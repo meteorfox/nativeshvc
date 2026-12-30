@@ -6,7 +6,7 @@ Everything is strictly opt-in:
 
 - When no scene passes are compiled in or active, `compose.c` takes its original fast path with zero extra render targets or copies.
 - Active passes run **before** `eng_picture_shader`, so Cathode CRT (`src/engine/cathode.c`) needs zero changes and works identically with or without any scene pass.
-- Multiple active passes chain automatically in registration order.
+- Multiple active passes chain automatically in registration order. A pass marked `in_place = 1` (such as `eng_particles2d`) blends directly onto the current render target in the same render pass without allocating an extra target or fullscreen copy.
 
 ---
 
@@ -102,6 +102,34 @@ nshvc_lighting_set(&L);
   - `cloud_shadow` + `cloud_offset_x/y`: drifting soft cloud shadows across sunlit maps.
   - `water_shimmer` + `map_offset_x/y` + `time_sec`: subtle sunlit specular highlights on ocean tiles.
 - **Limits:** `NSHVC_LIGHTS_MAX = 48`, `NSHVC_SHADOWS_MAX = 32`, `NSHVC_UNLIT_RECTS_MAX = 8`.
+
+---
+
+## Blended 2D Atmospheric Particles (`nshvc_particles_set`)
+
+When `NSHVC_LIGHT2D=ON`, `nativeshvc` also compiles an `in_place = 1` instanced 2D particle pass (`src/engine/particles2d.c`, `eng_particles2d`) registered immediately after `eng_light2d`. Call `nshvc_particles_set(&particles)` during `draw()` (or pass `NULL` / `.count = 0` when inactive).
+
+```c
+#ifdef NSHVC_LIGHT2D
+nshvc_particle pts[NSHVC_PARTICLES_MAX];
+nshvc_particles P = {
+    .enabled = 1,
+    .style = NSHVC_LIGHT_SMOOTH,        /* or NSHVC_LIGHT_PIXEL (SNES dot grid) */
+    .particles = pts, .count = npts,
+    .clip_rects = unlit_rects, .clip_rect_count = nrects
+};
+nshvc_particles_set(&P);
+#endif
+```
+
+- **Shapes (`nshvc_particle.shape`):**
+  - `NSHVC_PARTICLE_SOFT` (0): radial soft-core glow mote (ideal for embers, fireflies, spores, and sunlit dust).
+  - `NSHVC_PARTICLE_SPARK` (1): velocity-elongated streak oriented along `(vx, vy)` (ideal for magic sparks and crackle trails).
+- **Blending (`nshvc_particle.additivity`):**
+  - `0.0` = alpha-blended translucent mote, `1.0` = pure additive glow, and values in between interpolate smoothly using premultiplied `RR_BLEND_OVER` (`vec4(col * a, a * (1.0 - additivity))`) across all GPU backends without extra blend states.
+- **Composability:**
+  - Blends in-place onto `eng_light2d`'s output in the same render pass (zero extra targets or copies), works standalone if lighting is disabled, respects `clip_rects` so particles never bleed onto dialogue boxes or HUD windows, and runs cleanly before Cathode CRT.
+- **Limits:** `NSHVC_PARTICLES_MAX = 256`, `NSHVC_UNLIT_RECTS_MAX = 8`.
 
 ---
 

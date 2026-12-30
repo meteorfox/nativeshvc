@@ -114,6 +114,7 @@ typedef struct {
     uint32_t over;              /* 0xAARRGGBB blended over them by its alpha */
 #ifdef NSHVC_LIGHT2D
     nshvc_lighting lighting;    /* optional 2D lighting for this picture */
+    nshvc_particles particles;  /* optional 2D blended particles for this picture */
 #endif
 } eng_picture;
 
