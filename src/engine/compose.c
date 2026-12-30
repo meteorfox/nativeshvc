@@ -3015,6 +3015,9 @@ static void dots_pass(uint32_t k, int v, int wide)
 
 /* ---- composable post-composition scene passes (scene_pass.h) ---- */
 static const eng_scene_pass *const scene_passes[] = {
+#ifdef NSHVC_LIGHT2D
+    &eng_light2d,
+#endif
     NULL
 };
 

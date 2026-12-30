@@ -19,6 +19,9 @@ typedef struct eng_scene_pass {
                  int32_t scene_tex, int32_t who_tex, int window_res);
 } eng_scene_pass;
 
+#ifdef NSHVC_LIGHT2D
+extern const eng_scene_pass eng_light2d;
+#endif
 
 /* compose.c helpers available inside eng_scene_pass.emit() */
 uint32_t eng_scene_data_words(size_t count);    /* reserve `count` 32-bit words in F->data */

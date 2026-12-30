@@ -653,6 +653,108 @@ void nshvc_overlay_set(uint32_t id, nshvc_image i, const float corners[6], float
    nshvc_text_typed */
 void nshvc_text_input(int on);
 
+#ifdef NSHVC_LIGHT2D
+/* ---- 2D scene lighting (optional pre-picture-shader pass, per picture) -------------- */
+
+#define NSHVC_LIGHTS_MAX      64
+#define NSHVC_SHADOWS_MAX     64
+#define NSHVC_UNLIT_RECTS_MAX 4
+
+enum {
+    NSHVC_LIGHT_BG1      = 1u << 0,
+    NSHVC_LIGHT_BG2      = 1u << 1,
+    NSHVC_LIGHT_BG3      = 1u << 2,
+    NSHVC_LIGHT_BG4      = 1u << 3,
+    NSHVC_LIGHT_SPRITES  = 1u << 4,
+    NSHVC_LIGHT_BACKDROP = 1u << 5,
+    NSHVC_LIGHT_ALL      = 0x3Fu
+};
+
+typedef enum nshvc_light_style {
+    NSHVC_LIGHT_SMOOTH = 0,     /* smooth native-resolution falloff and shadows */
+    NSHVC_LIGHT_PIXEL  = 1      /* quantized to the picture's dot grid */
+} nshvc_light_style;
+
+typedef enum nshvc_shadow_style {
+    NSHVC_SHADOW_OVAL   = 0,    /* soft rounded teardrop/oval ground shadows */
+    NSHVC_SHADOW_SPRITE = 1     /* infer cast shadow shape directly from live sprite silhouettes */
+} nshvc_shadow_style;
+
+typedef enum nshvc_light_shape {
+    NSHVC_LIGHT_POINT = 0,      /* 360-degree radial point light (bulb, torch, campfire, lantern) */
+    NSHVC_LIGHT_SPOT  = 1,      /* directional cone beam (sconce, spotlight, doorway shaft) */
+    NSHVC_LIGHT_AREA  = 2       /* wide-aperture directional panel (window, skylight, glowing strip) */
+} nshvc_light_shape;
+
+enum {
+    NSHVC_PLIGHT_FLOOR_UP   = 1u << 0, /* floor-level source: strongly under-lits sprites from below */
+    NSHVC_PLIGHT_CORE       = 1u << 1, /* internal bright core sub-light (hidden from debug guides) */
+    NSHVC_PLIGHT_SIGIL_GLOW = 1u << 2  /* LED-style emissive floor rune/sigil radiating accent glow */
+};
+
+typedef struct nshvc_point_light {
+    float x, y;                 /* in picture dots (center of emitter or window aperture) */
+    float radius;               /* outer falloff reach in picture dots */
+    float inner_radius;         /* bright core radius before falloff begins */
+    float r, g, b;              /* light colour */
+    float intensity;            /* brightness multiplier */
+    float falloff;              /* falloff curve exponent (0 defaults to 2.0) */
+    uint8_t casts_shadows;      /* 1: shadow casters project shadows away from this light */
+    uint8_t flags;              /* NSHVC_PLIGHT_* bitmask */
+    uint8_t shape;              /* nshvc_light_shape: 0=POINT, 1=SPOT, 2=AREA */
+    float shimmer;              /* rim reflection shimmer multiplier (0 defaults to 1.0 = steady) */
+    float dir_angle;            /* SPOT/AREA emit direction in degrees (0=+X, 90=+Y down, 180=-X, 270=-Y) */
+    float cone_deg;             /* SPOT/AREA half-angle spread in degrees (0 defaults to 45 SPOT / 70 AREA) */
+    float width;                /* AREA aperture width in picture dots (perpendicular to dir_angle) */
+} nshvc_point_light;
+
+typedef struct nshvc_shadow_caster {
+    float x, y;                 /* feet / base position in picture dots */
+    float radius_x, radius_y;   /* base footprint width and depth in picture dots */
+    float height;               /* vertical height in picture dots (shadow length) */
+    float opacity;              /* 0..1 shadow darkness */
+    uint8_t kind;               /* 0: character/actor, 1: prop/monolith */
+} nshvc_shadow_caster;
+
+typedef struct nshvc_lighting {
+    uint8_t enabled;            /* 0: off (original picture, zero overhead) */
+    uint8_t style;              /* nshvc_light_style */
+    uint8_t lit_layers;         /* NSHVC_LIGHT_* bitmask of layers lit by ambient & lights */
+    uint8_t shadow_layers;      /* NSHVC_LIGHT_* bitmask of layers that receive cast shadows */
+    uint8_t rim_layers;         /* NSHVC_LIGHT_* bitmask of layers that receive rim highlights */
+    float ambient_r, ambient_g, ambient_b;
+    float dir_x, dir_y;         /* 2D direction toward directional light (sun/moon), in picture dots */
+    float dir_r, dir_g, dir_b;  /* directional sun/moon colour */
+    float dir_intensity;        /* 0: no directional light */
+    float dir_shadow_scale;     /* directional shadow length multiplier (0 defaults to 1.0) */
+    uint8_t dir_casts_shadows;  /* 1: shadow casters project parallel shadows away from (dir_x, dir_y) */
+    uint8_t shadow_style;       /* nshvc_shadow_style: 0=oval shape, 1=inferred from sprite silhouette */
+    uint8_t debug_guides;       /* 1: draw dev light, shadow-caster, directional & UI guide overlays */
+    float shadow_length;        /* cast shadow length multiplier (0 defaults to 1.0) */
+    float shadow_softness;      /* 0..1 shadow edge softness (<= 0 uses crisp default) */
+    float body_shade;           /* 0..1 directional front/back sprite shading contrast */
+    float contact_ao;           /* 0..1 grounded contact shadow directly beneath feet */
+    float rim_strength;         /* 0..1 directional rim highlight intensity */
+    float warmth_lift;          /* 0..1 soft atmospheric glow near bright light cores */
+    const nshvc_point_light   *lights;
+    uint32_t                   light_count;
+    const nshvc_shadow_caster *shadows;
+    uint32_t                   shadow_count;
+    const nshvc_rect          *unlit_rects; /* picture-dot rectangles skipped by lighting & shadows (UI boxes) */
+    uint32_t                   unlit_rect_count;
+    float cloud_shadow;         /* 0..1 drifting soft cloud shadow strength on shadow/sprite layers */
+    float cloud_offset_x;       /* world-space cloud shadow scroll X in picture dots */
+    float cloud_offset_y;       /* world-space cloud shadow scroll Y in picture dots */
+    float water_shimmer;        /* 0..1 subtle sunlit specular shimmer on ocean/water terrain */
+    float map_offset_x;         /* world-space terrain scroll X in picture dots (for water shimmer) */
+    float map_offset_y;         /* world-space terrain scroll Y in picture dots (for water shimmer) */
+    float time_sec;             /* elapsed seconds for subtle animated water shimmer */
+} nshvc_lighting;
+
+/* Sets 2D lighting for this picture (from draw; cleared at the start of each picture). */
+void nshvc_lighting_set(const nshvc_lighting *l);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

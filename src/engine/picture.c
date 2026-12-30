@@ -52,6 +52,12 @@ static nshvc_blend blend;
 static nshvc_sprite *sprites;
 static uint32_t nsprites, sprite_first;
 static size_t cap_sprites;
+#ifdef NSHVC_LIGHT2D
+static nshvc_lighting lighting;
+static nshvc_point_light lights_buf[NSHVC_LIGHTS_MAX];
+static nshvc_shadow_caster shadows_buf[NSHVC_SHADOWS_MAX];
+static nshvc_rect unlit_rects_buf[NSHVC_UNLIT_RECTS_MAX];
+#endif
 static uint32_t palette[256];       /* kept between pictures: 15-bit BGR, or ENG_RGB | 0xRRGGBB */
 /* entries 256 on (6.8), as kept, 256 to a page: grown by a write past entry 255, never shrunk; an entry never written is 0
    like the first 256 (black). A page's row of the palette texture is written when the page changed. */
@@ -655,6 +661,41 @@ void nshvc_sprites_set(const nshvc_sprite *list, uint32_t count, uint32_t first)
     nsprites = count;
     sprite_first = count ? first % count : 0;
 }
+
+#ifdef NSHVC_LIGHT2D
+void nshvc_lighting_set(const nshvc_lighting *l)
+{
+    static const char call[] = "nshvc_lighting_set";
+    if (!IN_DRAW(call))
+        return;
+    if (!l || !l->enabled) {
+        memset(&lighting, 0, sizeof lighting);
+        return;
+    }
+    lighting = *l;
+    lighting.lights = lights_buf;
+    lighting.shadows = shadows_buf;
+    lighting.unlit_rects = unlit_rects_buf;
+    if (l->light_count > NSHVC_LIGHTS_MAX)
+        lighting.light_count = NSHVC_LIGHTS_MAX;
+    if (l->shadow_count > NSHVC_SHADOWS_MAX)
+        lighting.shadow_count = NSHVC_SHADOWS_MAX;
+    if (l->unlit_rect_count > NSHVC_UNLIT_RECTS_MAX)
+        lighting.unlit_rect_count = NSHVC_UNLIT_RECTS_MAX;
+    if (lighting.light_count && l->lights)
+        memcpy(lights_buf, l->lights, lighting.light_count * sizeof *lights_buf);
+    else
+        lighting.light_count = 0;
+    if (lighting.shadow_count && l->shadows)
+        memcpy(shadows_buf, l->shadows, lighting.shadow_count * sizeof *shadows_buf);
+    else
+        lighting.shadow_count = 0;
+    if (lighting.unlit_rect_count && l->unlit_rects)
+        memcpy(unlit_rects_buf, l->unlit_rects, lighting.unlit_rect_count * sizeof *unlit_rects_buf);
+    else
+        lighting.unlit_rect_count = 0;
+}
+#endif
 
 /* a change from a line on; 0 (and nothing changed) for a value the field
    cannot take: Mode 7's outside is 0 repeat, 1 transparent, 2 tile 0 */
@@ -1906,6 +1947,9 @@ static void build(rr_frame *f)
     p.nsprites = nsprites;
     p.sprite_first = sprite_first;
     p.obj_interlace = sprite_interlace;
+#ifdef NSHVC_LIGHT2D
+    p.lighting = lighting;
+#endif
     compose(f, &p);
 }
 
@@ -1947,6 +1991,9 @@ void eng_picture_begin(void)
     nto_images = 0;
     plain = 0;
     nplain = 0;
+#ifdef NSHVC_LIGHT2D
+    memset(&lighting, 0, sizeof lighting);
+#endif
 }
 
 static void inspect(FILE *f)

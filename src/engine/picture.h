@@ -112,6 +112,9 @@ typedef struct {
     const uint32_t *lists;
     uint32_t nlists;
     uint32_t over;              /* 0xAARRGGBB blended over them by its alpha */
+#ifdef NSHVC_LIGHT2D
+    nshvc_lighting lighting;    /* optional 2D lighting for this picture */
+#endif
 } eng_picture;
 
 /* the picture shader that is on, if any, has stepped shades drawn smooth (picture_shader.c) */

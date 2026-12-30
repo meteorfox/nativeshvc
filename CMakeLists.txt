@@ -29,6 +29,7 @@ if(NSHVC_HOST STREQUAL "linux" OR NSHVC_HOST STREQUAL "android")
   set(_render_default vulkan)
 endif()
 set(NSHVC_RENDER "${_render_default}" CACHE STRING "the renderer: none, metal, vulkan, d3d12, d3d11")
+option(NSHVC_LIGHT2D "build the optional 2D scene lighting pass" OFF)
 option(NSHVC_EXAMPLES "build the examples" OFF)
 option(NSHVC_TESTS "build the checks" OFF)
 
@@ -50,6 +51,11 @@ add_library(nshvc STATIC
   src/engine/inspect.c
   src/engine/net.c
   src/dsp/resample.c src/dsp/curve.c)
+
+if(NSHVC_LIGHT2D)
+  target_sources(nshvc PRIVATE src/engine/light2d.c)
+  target_compile_definitions(nshvc PUBLIC NSHVC_LIGHT2D)
+endif()
 
 target_include_directories(nshvc
   PUBLIC include

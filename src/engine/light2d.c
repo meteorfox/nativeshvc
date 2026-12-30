@@ -1,0 +1,160 @@
+/* light2d.c: optional 2D scene lighting, dynamic cast shadows, rim highlights, and atmospheric
+ * overworld effects (cloud shadows, water shimmer) as a composable eng_scene_pass (scene_pass.h). */
+#include <math.h>
+#include <string.h>
+
+#include "scene_pass.h"
+#include "shaders/programs.h"
+
+static void pack_f(rr_frame *f, uint32_t at, float v)
+{
+    memcpy(&f->data[at], &v, sizeof v);
+}
+
+static int32_t pack_f_i32(float v)
+{
+    int32_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    return bits;
+}
+
+static int light2d_active(const eng_picture *p)
+{
+    return p->lighting.enabled != 0;
+}
+
+static int light2d_needs_who(const eng_picture *p)
+{
+    (void)p;
+    return 1;
+}
+
+static void light2d_emit(rr_frame *f, const eng_picture *p,
+                         int32_t scene_tex, int32_t who_tex, int window_res)
+{
+    const nshvc_lighting *L = &p->lighting;
+    rr_uniform *u;
+    rr_cmd *d;
+    uint32_t light_off = 0, shadow_off = 0, rect_off = 0, k;
+
+    if (L->light_count) {
+        light_off = eng_scene_data_words((size_t)L->light_count * 16);
+        for (k = 0; k < L->light_count; k++) {
+            const nshvc_point_light *pt = &L->lights[k];
+            uint32_t b = light_off + k * 16;
+            uint32_t shape = (pt->shape <= NSHVC_LIGHT_AREA) ? (uint32_t)pt->shape : 0u;
+            uint32_t packed_flags = ((uint32_t)pt->flags & 0x0Fu) | (shape << 4);
+            float rad = pt->dir_angle * 0.01745329252f;
+            float cone = pt->cone_deg > 0.0f ? pt->cone_deg : (shape == NSHVC_LIGHT_AREA ? 70.0f : 45.0f);
+            if (cone < 5.0f) cone = 5.0f;
+            if (cone > 88.0f) cone = 88.0f;
+            float half_w = (shape == NSHVC_LIGHT_AREA && pt->width > 0.0f) ? (pt->width * 0.5f) : 0.0f;
+            pack_f(f, b + 0, pt->x);
+            pack_f(f, b + 1, pt->y);
+            pack_f(f, b + 2, pt->radius);
+            pack_f(f, b + 3, pt->inner_radius);
+            pack_f(f, b + 4, pt->r);
+            pack_f(f, b + 5, pt->g);
+            pack_f(f, b + 6, pt->b);
+            pack_f(f, b + 7, pt->intensity);
+            pack_f(f, b + 8, pt->falloff > 0.0f ? pt->falloff : 2.0f);
+            pack_f(f, b + 9, pt->casts_shadows ? 1.0f : 0.0f);
+            pack_f(f, b + 10, (float)packed_flags);
+            pack_f(f, b + 11, pt->shimmer > 0.0f ? pt->shimmer : 1.0f);
+            pack_f(f, b + 12, cosf(rad));
+            pack_f(f, b + 13, sinf(rad));
+            pack_f(f, b + 14, cosf(cone * 0.01745329252f));
+            pack_f(f, b + 15, half_w);
+        }
+    }
+    if (L->shadow_count) {
+        shadow_off = eng_scene_data_words((size_t)L->shadow_count * 8);
+        for (k = 0; k < L->shadow_count; k++) {
+            const nshvc_shadow_caster *s = &L->shadows[k];
+            uint32_t b = shadow_off + k * 8;
+            pack_f(f, b + 0, s->x);
+            pack_f(f, b + 1, s->y);
+            pack_f(f, b + 2, s->radius_x);
+            pack_f(f, b + 3, s->radius_y);
+            pack_f(f, b + 4, s->height);
+            pack_f(f, b + 5, s->opacity);
+            pack_f(f, b + 6, (float)s->kind);
+            pack_f(f, b + 7, 0.0f);
+        }
+    }
+    if (L->unlit_rect_count) {
+        rect_off = eng_scene_data_words((size_t)L->unlit_rect_count * 4);
+        for (k = 0; k < L->unlit_rect_count; k++) {
+            const nshvc_rect *r = &L->unlit_rects[k];
+            uint32_t b = rect_off + k * 4;
+            pack_f(f, b + 0, r->x0);
+            pack_f(f, b + 1, r->y0);
+            pack_f(f, b + 2, r->x1);
+            pack_f(f, b + 3, r->y1);
+        }
+    }
+
+    d = eng_scene_draw(P_LIGHT2D, &u);
+    u->f[4][2] = L->dir_shadow_scale > 0.0f ? L->dir_shadow_scale : 1.0f;
+    u->f[4][3] = L->shadow_length > 0.0f ? L->shadow_length : 1.0f;
+    u->f[5][0] = L->ambient_r;
+    u->f[5][1] = L->ambient_g;
+    u->f[5][2] = L->ambient_b;
+    u->f[5][3] = eng_scene_brightness();
+    u->f[6][0] = L->rim_strength;
+    u->f[6][1] = L->warmth_lift;
+    {
+        float dx = L->dir_x, dy = L->dir_y;
+        float dl = sqrtf(dx * dx + dy * dy);
+        if (dl > 0.0001f) {
+            dx /= dl;
+            dy /= dl;
+        } else {
+            dx = 0.0f;
+            dy = -1.0f;
+        }
+        u->f[6][2] = dx;
+        u->f[6][3] = dy;
+    }
+    u->f[7][0] = L->dir_r;
+    u->f[7][1] = L->dir_g;
+    u->f[7][2] = L->dir_b;
+    u->f[7][3] = L->dir_intensity;
+    u->i[0][0] = p->w;
+    u->i[0][1] = p->h;
+    u->i[0][2] = (int32_t)L->shadow_style;
+    u->i[0][3] = (int32_t)rect_off;
+    u->i[1][0] = window_res;
+    u->i[1][1] = (int32_t)L->style;
+    u->i[1][2] = (int32_t)(L->lit_layers ? L->lit_layers : NSHVC_LIGHT_ALL);
+    u->i[1][3] = (int32_t)L->shadow_layers;
+    u->i[2][0] = (int32_t)L->rim_layers;
+    u->i[2][1] = (int32_t)light_off;
+    u->i[2][2] = (int32_t)L->light_count;
+    u->i[2][3] = (int32_t)shadow_off;
+    u->i[3][0] = (int32_t)L->shadow_count;
+    u->i[3][1] = 0;
+    u->i[3][2] = 0;
+    u->i[3][3] = (L->dir_casts_shadows ? 1 : 0) | (L->debug_guides ? 2 : 0);
+    u->i[4][0] = (int32_t)((L->shadow_softness > 0.0f ? L->shadow_softness : 0.45f) * 1000.0f + 0.5f);
+    u->i[4][1] = (int32_t)((L->body_shade >= 0.0f ? L->body_shade : 0.50f) * 1000.0f + 0.5f);
+    u->i[4][2] = (int32_t)((L->contact_ao >= 0.0f ? L->contact_ao : 0.55f) * 1000.0f + 0.5f);
+    u->i[4][3] = (int32_t)L->unlit_rect_count;
+    u->i[5][0] = pack_f_i32(L->cloud_shadow > 0.0f ? L->cloud_shadow : 0.0f);
+    u->i[5][1] = pack_f_i32(L->cloud_offset_x);
+    u->i[5][2] = pack_f_i32(L->cloud_offset_y);
+    u->i[5][3] = pack_f_i32(L->water_shimmer > 0.0f ? L->water_shimmer : 0.0f);
+    u->i[6][0] = pack_f_i32(L->map_offset_x);
+    u->i[6][1] = pack_f_i32(L->map_offset_y);
+    u->i[6][2] = pack_f_i32(L->time_sec);
+    u->i[6][3] = 0;
+    d->tex[0] = scene_tex;
+    d->tex[10] = who_tex;
+}
+
+const eng_scene_pass eng_light2d = {
+    .name = "light2d",
+    .active = light2d_active,
+    .needs_who = light2d_needs_who,
+    .emit = light2d_emit
+};
