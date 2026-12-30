@@ -116,7 +116,7 @@ There's one shortcut. If every layer and sprite is on whole dots, and there's no
 
 ## Using it
 
-Start with [docs/conversion-guide.md](docs/conversion-guide.md), which walks you through bringing a game over and uses a full game as its example. [docs/api.md](docs/api.md) is the full reference.
+Start with [docs/conversion-guide.md](docs/conversion-guide.md), which walks you through bringing a game over and uses a full game as its example. [docs/api.md](docs/api.md) is the full reference, and [docs/scene-passes.md](docs/scene-passes.md) documents optional composable scene passes (such as `-DNSHVC_LIGHT2D=ON`).
 
 [examples/comet](examples/comet) is a small, complete game that uses each part of the engine. [`examples/`](examples) also has a full commercial game converted to it, with credit to its original authors.
 
