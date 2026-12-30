@@ -105,7 +105,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RR_SIDES 27             /* the most side targets a frame draws into */
+#define RR_SIDES 31             /* the most side targets a frame draws into */
 #define RR_LIGHTS 19            /* the most light targets a frame draws into */
 #define RR_PROGRAMS 36          /* programs compiled into the backend */
 #define RR_CLIP_PROGRAM 17      /* the engine's instanced mesh program (programs.h P_LIST_MESH): its vertex stage writes clip distances, which a Vulkan device without shaderClipDistance lacks: it is then left out and its draws skipped */
