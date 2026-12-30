@@ -25,6 +25,7 @@
 #define P_STRAIGHT 18   /* a draw list's side target, resolved, copied into the image it is drawn into (6.16): straight alpha */
 #define P_IMAGE_DOTS 22 /* a finished picture, a texel a dot, enlarged into the window (after the renderer's own, rr.h RR_SHOW to RR_MIPS_LAYER) */
 #define P_LIGHT2D 36    /* 2D scene lighting, cast shadows, and rim light over the composed scene */
+#define P_PARTICLES2D 37 /* 2D blended atmospheric particles and battle sparks over the composed scene */
 
 /* the stencil's bits in a screen's target */
 #define SB_SPRITE 1     /* a sprite's pixel is here: those after it are hidden */
