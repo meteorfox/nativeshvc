@@ -17,7 +17,7 @@ ivec2 cell(int q, int times, ivec2 which)
     int dot_ = int((float(q) + 0.5) / float(times)), at = q - dot_ * times;
     return ivec2(dot_, ((at < 8 ? which.x : which.y) >> ((at & 7) * 4)) & 15);
 }
-vec3 look(ivec2 x, ivec2 y) { return texelFetch(tc0, ivec2(x.x, y.x + (y.y * u.i[1].z + x.y) * u.i[1].w), 0).rgb; }
+vec4 look(ivec2 x, ivec2 y) { return texelFetch(tc0, ivec2(x.x, y.x + (y.y * u.i[1].z + x.y) * u.i[1].w), 0); }
 
 void main()
 {
@@ -35,8 +35,14 @@ void main()
         y0 = y1;
     else if (w.y == 0.0)
         y1 = y0;
-    vec3 c = look(x0, y0);
-    if (x0 != x1 || y0 != y1)
-        c = c * share(w, 0, 0) + look(x1, y0) * share(w, 1, 0) + look(x0, y1) * share(w, 0, 1) + look(x1, y1) * share(w, 1, 1);
-    o = vec4(c, 1.0);
+    vec4 c00 = look(x0, y0);
+    vec3 c = c00.rgb;
+    float a = u.i[7].z != 0 ? c00.a : 1.0;
+    if (x0 != x1 || y0 != y1) {
+        vec4 c10 = look(x1, y0), c01 = look(x0, y1), c11 = look(x1, y1);
+        c = c00.rgb * share(w, 0, 0) + c10.rgb * share(w, 1, 0) + c01.rgb * share(w, 0, 1) + c11.rgb * share(w, 1, 1);
+        if (u.i[7].z != 0)
+            a = w.x < 0.5 ? (w.y < 0.5 ? c00.a : c01.a) : (w.y < 0.5 ? c10.a : c11.a);
+    }
+    o = vec4(c, a);
 }

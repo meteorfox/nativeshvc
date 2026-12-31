@@ -31,21 +31,22 @@ float wf(int idx) { return uintBitsToFloat(data.w[idx]); }
 
 vec3 sample_scene(ivec2 last, ivec2 shake_dot, vec2 step_px)
 {
+    ivec2 size = textureSize(tc0, 0);
     if (u.i[1].x != 0) {
-        ivec2 size = textureSize(tc0, 0);
         ivec2 p = clamp(ivec2(gl_FragCoord.xy + vec2(shake_dot) * step_px), ivec2(0), size - 1);
         return texelFetch(tc0, p, 0).rgb;
     }
-    vec2 t_pos = v_t + vec2(shake_dot);
+    ivec2 tlast = size - 1;
+    vec2 t_pos = v_t + vec2(shake_dot) * u.f[4].xy;
     ivec2 k;
     vec2 w;
     sharp(t_pos, k, w);
     if ((w.x == 0.0 || w.x == 1.0) && (w.y == 0.0 || w.y == 1.0))
-        return texelFetch(tc0, clamp(k - 1 + ivec2(w), ivec2(0), last), 0).rgb;
+        return texelFetch(tc0, clamp(k - 1 + ivec2(w), ivec2(0), tlast), 0).rgb;
     vec3 acc = vec3(0.0);
     for (int j = 0; j < 2; j++)
         for (int i = 0; i < 2; i++)
-            acc += texelFetch(tc0, clamp(k - 1 + ivec2(i, j), ivec2(0), last), 0).rgb * share(w, i, j);
+            acc += texelFetch(tc0, clamp(k - 1 + ivec2(i, j), ivec2(0), tlast), 0).rgb * share(w, i, j);
     return acc;
 }
 
@@ -57,13 +58,13 @@ uint decode_who(float wa)
 
 uint layer_bit_at(ivec2 last, ivec2 dot_offset, vec2 step_px)
 {
+    ivec2 size = textureSize(taux, 0);
     float wa;
     if (u.i[1].x != 0) {
-        ivec2 size = textureSize(taux, 0);
         ivec2 p = clamp(ivec2(gl_FragCoord.xy + vec2(dot_offset) * step_px), ivec2(0), size - 1);
         wa = texelFetch(taux, p, 0).a;
     } else {
-        ivec2 p = clamp(ivec2(floor(v_t)) + dot_offset, ivec2(0), last);
+        ivec2 p = clamp(ivec2(floor(v_t + vec2(dot_offset) * u.f[4].xy)), ivec2(0), size - 1);
         wa = texelFetch(taux, p, 0).a;
     }
     return decode_who(wa);
@@ -72,12 +73,12 @@ uint layer_bit_at(ivec2 last, ivec2 dot_offset, vec2 step_px)
 /* Samples scene colour at an arbitrary picture-dot coordinate `dot_pos` (used for emissive floor rune bloom). */
 vec3 sample_scene_at(ivec2 last, vec2 dot_pos, vec2 step_px)
 {
+    ivec2 size = textureSize(tc0, 0);
     if (u.i[1].x != 0) {
-        ivec2 size = textureSize(tc0, 0);
         ivec2 p = clamp(ivec2(gl_FragCoord.xy + (dot_pos - v_p) * step_px), ivec2(0), size - 1);
         return texelFetch(tc0, p, 0).rgb;
     } else {
-        ivec2 p = clamp(ivec2(floor(dot_pos)), ivec2(0), last);
+        ivec2 p = clamp(ivec2(floor(dot_pos * u.f[4].xy)), ivec2(0), size - 1);
         return texelFetch(tc0, p, 0).rgb;
     }
 }
@@ -87,13 +88,13 @@ float sprite_mask_at(ivec2 last, vec2 dot_pos, vec2 step_px, uint rim_mask)
 {
     if (dot_pos.x < 0.0 || dot_pos.y < 0.0 || dot_pos.x > float(last.x) || dot_pos.y > float(last.y))
         return 0.0;
+    ivec2 size = textureSize(taux, 0);
     float wa;
     if (u.i[1].x != 0) {
-        ivec2 size = textureSize(taux, 0);
         ivec2 p = clamp(ivec2(gl_FragCoord.xy + (dot_pos - v_p) * step_px), ivec2(0), size - 1);
         wa = texelFetch(taux, p, 0).a;
     } else {
-        ivec2 p = clamp(ivec2(floor(dot_pos)), ivec2(0), last);
+        ivec2 p = clamp(ivec2(floor(dot_pos * u.f[4].xy)), ivec2(0), size - 1);
         wa = texelFetch(taux, p, 0).a;
     }
     return ((decode_who(wa) & rim_mask) != 0u) ? 1.0 : 0.0;
@@ -211,21 +212,24 @@ float eval_caster_shadow(ivec2 last, vec2 pos, vec2 cpos, float rx, float ry, fl
 }
 
 /* Seamless periodic 2D value noise (tiles cleanly across wrapping world maps). */
-float cloud_hash(vec2 cell, vec2 period)
+float cloud_hash_wrap(vec2 c)
 {
-    vec2 c = mod(mod(cell, period) + period, period);
     return fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453123);
 }
 
 float cloud_noise(vec2 p, vec2 period)
 {
     vec2 i = floor(p);
-    vec2 f = fract(p);
+    vec2 f = p - i;
     vec2 u2 = f * f * (3.0 - 2.0 * f);
-    float a = cloud_hash(i, period);
-    float b = cloud_hash(i + vec2(1.0, 0.0), period);
-    float c = cloud_hash(i + vec2(0.0, 1.0), period);
-    float d = cloud_hash(i + vec2(1.0, 1.0), period);
+    vec2 i0 = mod(i, period);
+    vec2 i1 = i0 + vec2(1.0);
+    if (i1.x >= period.x) i1.x -= period.x;
+    if (i1.y >= period.y) i1.y -= period.y;
+    float a = cloud_hash_wrap(i0);
+    float b = cloud_hash_wrap(vec2(i1.x, i0.y));
+    float c = cloud_hash_wrap(vec2(i0.x, i1.y));
+    float d = cloud_hash_wrap(i1);
     return mix(mix(a, b, u2.x), mix(c, d, u2.x), u2.y);
 }
 
@@ -233,13 +237,21 @@ float cloud_noise(vec2 p, vec2 period)
    Uses broad wind-swept cumulus banks (128x85 dot macro cells) with billowy sub-lobes and crisp sunlit gaps. */
 float eval_cloud_shadow(vec2 world_p)
 {
-    vec2 p1 = vec2(world_p.x * (4.0 / 512.0), (world_p.y + world_p.x * (1.0 / 3.0)) * (6.0 / 512.0));
-    vec2 p2 = vec2(world_p.x * (8.0 / 512.0), (world_p.y + world_p.x * (1.0 / 3.0)) * (12.0 / 512.0)) + vec2(3.7, 5.1);
-    vec2 p3 = world_p * vec2(16.0 / 512.0, 24.0 / 512.0) + vec2(7.3, 1.9);
-    float n1 = cloud_noise(p1, vec2(4.0, 6.0));
-    float n2 = cloud_noise(p2, vec2(8.0, 12.0));
-    float n3 = cloud_noise(p3, vec2(16.0, 24.0));
-    float n = n1 * 0.64 + n2 * 0.26 + n3 * 0.10;
+    vec2 sheared = vec2(world_p.x, world_p.y + world_p.x * (1.0 / 3.0));
+    float n1 = cloud_noise(sheared * vec2(4.0 / 512.0, 6.0 / 512.0), vec2(4.0, 6.0));
+    float n1w = n1 * 0.64;
+    if (n1w <= 0.12)
+        return 0.0;
+    if (n1w >= 0.62)
+        return 1.0;
+    float n2 = cloud_noise(sheared * vec2(8.0 / 512.0, 12.0 / 512.0) + vec2(3.7, 5.1), vec2(8.0, 12.0));
+    float n12 = n1w + n2 * 0.26;
+    if (n12 <= 0.38)
+        return 0.0;
+    if (n12 >= 0.62)
+        return 1.0;
+    float n3 = cloud_noise(world_p * vec2(16.0 / 512.0, 24.0 / 512.0) + vec2(7.3, 1.9), vec2(16.0, 24.0));
+    float n = n12 + n3 * 0.10;
     return smoothstep(0.48, 0.62, n);
 }
 
@@ -267,6 +279,52 @@ vec2 eval_water_glint(ivec2 last, vec3 c, vec2 dot_p, vec2 map_off, vec2 step_px
     if (sun_open < 0.45 || !is_water_dot(c))
         return vec2(0.0);
 
+    /* World-space integer SNES dot grid partitioned into wide staggered 18x14 glint cells
+       so glints stay sparse and serene rather than peppering the ocean. Check cell hash,
+       glint coordinates, and phase BEFORE sampling 4 neighbors to reject >99.9% of ocean pixels. */
+    vec2 wp = floor(dot_p + map_off);
+    float cell_h = 14.0;
+    float cell_w = 18.0;
+    float cy = floor(wp.y / cell_h);
+    float stag = mod(cy, 2.0) * 9.0;
+    float sx = wp.x + stag;
+    float cx = floor(sx / cell_w);
+    int lx = int(floor(sx - cx * cell_w));
+    int ly = int(floor(wp.y - cy * cell_h));
+
+    vec2 cid = vec2(cx, cy);
+    float h0 = water_cell_hash(cid);
+    /* Smooth quadratic density curve driven directly by shimmer_amt (0 = off, ~0.35 = sparse, 1.0 = lively). */
+    float dens_curve = clamp(shimmer_amt, 0.0, 1.0);
+    dens_curve = dens_curve * (0.30 + 0.70 * dens_curve);
+    float max_density_cap = clamp(dens_curve * 0.92, 0.0, 0.95);
+    if (h0 > max_density_cap)
+        return vec2(0.0);
+
+    float h1 = water_cell_hash(cid + vec2(17.3, 9.1));
+    float h2 = water_cell_hash(cid + vec2(41.7, 23.9));
+    int ax = 3 + int(floor(h1 * 11.0));
+    int ay = 3 + int(floor(h2 * 8.0));
+
+    bool near_glint = ((lx == ax || lx == ax + 1) && ly == ay) || (lx == ax && abs(ly - ay) == 1);
+    if (!near_glint)
+        return vec2(0.0);
+
+    float h3 = water_cell_hash(cid + vec2(73.1, 59.3));
+    int tick = int(floor(t * 10.0));
+    float pace = mix(1.45, 0.75, clamp(shimmer_amt, 0.0, 1.0));
+
+    int period_shore = max(int(floor((28.0 + h3 * 22.0) * pace)), 12);
+    int ph_shore = (tick + int(floor(h0 * float(period_shore) * 3.0))) % period_shore;
+    if (ph_shore < 0) ph_shore += period_shore;
+
+    int period_open = max(int(floor((42.0 + h3 * 34.0) * pace)), 12);
+    int ph_open = (tick + int(floor(h0 * float(period_open) * 3.0))) % period_open;
+    if (ph_open < 0) ph_open += period_open;
+
+    if (ph_shore > 1 && ph_open > 1)
+        return vec2(0.0);
+
     /* Confirm contiguous water body (+ detect adjacent bright shoreline foam/sand bank). */
     const ivec2 offs[4] = ivec2[4](ivec2(2, 0), ivec2(-2, 0), ivec2(0, 2), ivec2(0, -2));
     int water_nbrs = 0;
@@ -283,44 +341,11 @@ vec2 eval_water_glint(ivec2 last, vec3 c, vec2 dot_p, vec2 map_off, vec2 step_px
         return vec2(0.0);
 
     bool is_shore = (shore_nbrs >= 1);
-
-    /* World-space integer SNES dot grid partitioned into wide staggered 18x14 glint cells
-       so glints stay sparse and serene rather than peppering the ocean. */
-    vec2 wp = floor(dot_p + map_off);
-    float cell_h = 14.0;
-    float cell_w = 18.0;
-    float cy = floor(wp.y / cell_h);
-    float stag = mod(cy, 2.0) * 9.0;
-    float sx = wp.x + stag;
-    float cx = floor(sx / cell_w);
-    int lx = int(floor(sx - cx * cell_w));
-    int ly = int(floor(wp.y - cy * cell_h));
-
-    vec2 cid = vec2(cx, cy);
-    float h0 = water_cell_hash(cid);
-    /* Smooth quadratic density curve driven directly by shimmer_amt (0 = off, ~0.35 = sparse, 1.0 = lively). */
-    float dens_curve = clamp(shimmer_amt, 0.0, 1.0);
-    dens_curve = dens_curve * (0.30 + 0.70 * dens_curve);
     float density_cap = clamp(dens_curve * (is_shore ? 0.92 : 0.46), 0.0, 0.95);
     if (h0 > density_cap)
         return vec2(0.0);
 
-    float h1 = water_cell_hash(cid + vec2(17.3, 9.1));
-    float h2 = water_cell_hash(cid + vec2(41.7, 23.9));
-    float h3 = water_cell_hash(cid + vec2(73.1, 59.3));
-
-    int ax = 3 + int(floor(h1 * 11.0));
-    int ay = 3 + int(floor(h2 * 8.0));
-
-    /* Quantized 10 FPS stepped cycle (6 frames per glint step @ 60 Hz) with long calm pauses. */
-    int tick = int(floor(t * 10.0));
-    float pace = mix(1.45, 0.75, clamp(shimmer_amt, 0.0, 1.0));
-    int period = int(floor((is_shore ? (28.0 + h3 * 22.0) : (42.0 + h3 * 34.0)) * pace));
-    if (period < 12) period = 12;
-    int phase_off = int(floor(h0 * float(period) * 3.0));
-    int ph = (tick + phase_off) % period;
-    if (ph < 0) ph += period;
-
+    int ph = is_shore ? ph_shore : ph_open;
     float bright_scale = mix(0.62, 1.0, clamp(shimmer_amt, 0.0, 1.0));
     if (ph == 0) {
         /* Frame 0: 1x1 step-on dim cyan glint */
@@ -370,8 +395,18 @@ void main()
     }
     vec2 base_p = v_p + vec2(shake_dot);
 
-    vec3 col = sample_scene(last, shake_dot, step_px);
-    uint layer_bit = layer_bit_at(last, shake_dot, step_px);
+    vec3 col;
+    uint layer_bit;
+    if (u.i[1].x != 0 && (u.i[3].w & 8) != 0) {
+        ivec2 size = textureSize(tc0, 0);
+        ivec2 p = clamp(ivec2(gl_FragCoord.xy + vec2(shake_dot) * step_px), ivec2(0), size - 1);
+        vec4 sr = texelFetch(tc0, p, 0);
+        col = sr.rgb;
+        layer_bit = decode_who(sr.a);
+    } else {
+        col = sample_scene(last, shake_dot, step_px);
+        layer_bit = layer_bit_at(last, shake_dot, step_px);
+    }
 
     int style = u.i[1].y;
     uint lit_mask = uint(u.i[1].z);
@@ -487,11 +522,12 @@ void main()
         bool recv_shadow = shadow_cnt > 0 && (layer_bit & shadow_mask) != 0u;
 
         /* Background architectural surface detail & 2D carved relief normal (zero on flat dark void).
-           Allows dark blue-tinted SNES stone pillars/walls to catch directional & bottom-lit bounce reflections. */
+           Neighbor gradient fetches are computed lazily only when a local light reaches this pixel. */
         float bg_detail = 0.0;
         float bg_refl = 0.0;
         vec2 bg_normal = vec2(0.0);
         float bg_edge = 0.0;
+        bool have_bg_normal = false;
         if (!is_sprite) {
             float bg_max = max(col.r, max(col.g, col.b));
             bg_detail = smoothstep(0.075, 0.16, bg_max);
@@ -499,20 +535,6 @@ void main()
                 float lin_peak = max(lin.r, max(lin.g, lin.b));
                 float lin_luma = dot(lin, vec3(0.25, 0.45, 0.30));
                 bg_refl = mix(lin_luma, lin_peak, 0.55) * bg_detail;
-                vec3 sr = sample_scene_at(last, pos + vec2( 1.0,  0.0), step_px);
-                vec3 sl = sample_scene_at(last, pos + vec2(-1.0,  0.0), step_px);
-                vec3 sd = sample_scene_at(last, pos + vec2( 0.0,  1.0), step_px);
-                vec3 su = sample_scene_at(last, pos + vec2( 0.0, -1.0), step_px);
-                float lr = dot(sr, vec3(0.299, 0.587, 0.114));
-                float ll = dot(sl, vec3(0.299, 0.587, 0.114));
-                float ld = dot(sd, vec3(0.299, 0.587, 0.114));
-                float lu = dot(su, vec3(0.299, 0.587, 0.114));
-                vec2 g = vec2(ll - lr, lu - ld); /* points from solid stone outward toward dark recess/edge */
-                float gl = length(g);
-                if (gl > 0.005) {
-                    bg_normal = g / gl;
-                    bg_edge = clamp(gl * 4.5, 0.0, 1.0);
-                }
             }
         }
 
@@ -620,17 +642,8 @@ void main()
             int b = light_off + li * 16;
             vec2 lpos = vec2(wf(b + 0), wf(b + 1));
             float radius = max(wf(b + 2), 0.001);
-            float inner = clamp(wf(b + 3), 0.0, radius * 0.99);
-            vec3 lcol = vec3(wf(b + 4), wf(b + 5), wf(b + 6));
-            float intensity = wf(b + 7);
-            float falloff = max(wf(b + 8), 0.25);
-            float casts = wf(b + 9);
             int lflags = int(floor(wf(b + 10) + 0.5));
-            float shimmer = wf(b + 11);
             int lshape = (lflags >> 4) & 3;
-            vec2 emit_dir = vec2(wf(b + 12), wf(b + 13));
-            float cos_cone = clamp(wf(b + 14), 0.02, 0.996);
-            float half_w = max(wf(b + 15), 0.0);
             bool floor_up = (lflags & 1) != 0;
             bool sigil_glow = (lflags & 4) != 0;
             bool bg_only = (lflags & 8) != 0;
@@ -642,6 +655,20 @@ void main()
                 continue;
             if (rift_lens && (layer_bit & 4u) != 0u)
                 continue;
+            if (!floor_up && !sigil_glow && lshape != 2) {
+                vec2 dl = lpos - pos;
+                if (dot(dl, dl) >= radius * radius)
+                    continue;
+            }
+            float inner = clamp(wf(b + 3), 0.0, radius * 0.99);
+            vec3 lcol = vec3(wf(b + 4), wf(b + 5), wf(b + 6));
+            float intensity = wf(b + 7);
+            float falloff = max(wf(b + 8), 0.25);
+            float casts = wf(b + 9);
+            float shimmer = wf(b + 11);
+            vec2 emit_dir = vec2(wf(b + 12), wf(b + 13));
+            float cos_cone = clamp(wf(b + 14), 0.02, 0.996);
+            float half_w = max(wf(b + 15), 0.0);
 
             /* LED-style emissive floor sigil lighting (NSHVC_PLIGHT_SIGIL_GLOW):
                NOT a radial point-light flood. Lights up ONLY the engraved rune strokes like recessed LED strips
@@ -749,6 +776,20 @@ void main()
                     float up_dy = lpos.y - pos.y; /* positive above the flame */
                     float above_w = smoothstep(-10.0, 16.0, up_dy);
                     if (above_w > 0.001) {
+                        if (!have_bg_normal) {
+                            vec3 sr = sample_scene_at(last, pos + vec2( 1.0,  0.0), step_px);
+                            vec3 sl = sample_scene_at(last, pos + vec2(-1.0,  0.0), step_px);
+                            vec3 sd = sample_scene_at(last, pos + vec2( 0.0,  1.0), step_px);
+                            vec3 su = sample_scene_at(last, pos + vec2( 0.0, -1.0), step_px);
+                            vec2 g = vec2(dot(sl - sr, vec3(0.299, 0.587, 0.114)),
+                                          dot(su - sd, vec3(0.299, 0.587, 0.114)));
+                            float gl = length(g);
+                            if (gl > 0.005) {
+                                bg_normal = g / gl;
+                                bg_edge = clamp(gl * 4.5, 0.0, 1.0);
+                            }
+                            have_bg_normal = true;
+                        }
                         vec2 bdir = to_light / d;
                         float dist_w = pow(clamp(1.0 - d / bounce_r, 0.0, 1.0), 1.45);
                         float height_w = exp(-max(up_dy, 0.0) / max(radius * 1.65, 24.0));
@@ -859,6 +900,20 @@ void main()
             /* Albedo-neutral carved stone reflection for local lights (e.g. warm altar fire kissing cold
                blue-slate stone pillars facing the statue without fogging up empty black void). */
             if (!is_sprite && bg_detail > 0.001 && !floor_up && d > 1.0) {
+                if (!have_bg_normal) {
+                    vec3 sr = sample_scene_at(last, pos + vec2( 1.0,  0.0), step_px);
+                    vec3 sl = sample_scene_at(last, pos + vec2(-1.0,  0.0), step_px);
+                    vec3 sd = sample_scene_at(last, pos + vec2( 0.0,  1.0), step_px);
+                    vec3 su = sample_scene_at(last, pos + vec2( 0.0, -1.0), step_px);
+                    vec2 g = vec2(dot(sl - sr, vec3(0.299, 0.587, 0.114)),
+                                  dot(su - sd, vec3(0.299, 0.587, 0.114)));
+                    float gl = length(g);
+                    if (gl > 0.005) {
+                        bg_normal = g / gl;
+                        bg_edge = clamp(gl * 4.5, 0.0, 1.0);
+                    }
+                    have_bg_normal = true;
+                }
                 float face = clamp(dot(bg_normal, ldir), 0.0, 1.0) * bg_edge;
                 float flick = mix(1.0, clamp(shimmer, 0.75, 1.35), 0.40);
                 float stone_str = intensity * att * vis * flick * (0.30 + 0.78 * face);
@@ -895,8 +950,11 @@ void main()
                     vec2 cpos = vec2(wf(sb + 0), wf(sb + 1));
                     float rx = max(wf(sb + 2), 1.0);
                     float ry = max(wf(sb + 3), 1.0);
+                    vec2 dp = pos - cpos;
+                    if (abs(dp.x) >= rx * 1.15 || abs(dp.y) >= ry * 1.15)
+                        continue;
                     float op = clamp(wf(sb + 5), 0.0, 1.0);
-                    vec2 rel = (pos - cpos) / vec2(rx, ry);
+                    vec2 rel = dp / vec2(rx, ry);
                     float cd = length(rel);
                     if (cd < 1.15) {
                         float soft = (style == 1) ? 0.08 : 0.42;

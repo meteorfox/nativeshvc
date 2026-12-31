@@ -147,7 +147,7 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
         u->i[3][2] = sy;
     }
     u->i[3][3] = (L->dir_casts_shadows ? 1 : 0) | (L->debug_guides ? 2 : 0)
-               | (has_rift_lens ? 4 : 0);
+               | (has_rift_lens ? 4 : 0) | (scene_tex == who_tex ? 8 : 0);
     u->i[4][0] = (int32_t)((L->shadow_softness > 0.0f ? L->shadow_softness : 0.45f) * 1000.0f + 0.5f);
     u->i[4][1] = (int32_t)((L->body_shade >= 0.0f ? L->body_shade : 0.50f) * 1000.0f + 0.5f);
     u->i[4][2] = (int32_t)((L->contact_ao >= 0.0f ? L->contact_ao : 0.55f) * 1000.0f + 0.5f);

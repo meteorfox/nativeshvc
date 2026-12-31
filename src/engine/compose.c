@@ -87,6 +87,8 @@ static eng_across beside;   /* once for each stretch of a dot along the line, as
 static int raster_points;       /* the raster is of single texels, many to a dot (eng_scene_points) */
 static int raster_w, raster_h;  /* the size the scene is drawn at for a picture shader (eng_scene_raster); 0 the window's */
 static int scene_passed;        /* non-zero when one or more eng_scene_pass ran for this picture */
+static int fine_scene_passes;   /* non-zero when fine_times() defers scene passes until after divert(1) */
+static float scene_pass_sx = 1.0f, scene_pass_sy = 1.0f; /* texel scale per picture dot for the first scene pass (1.0 or fine_times across/down) */
 static int32_t sub_tex;         /* the texture the colour maths read the sub screen from (dots_picture has one of its own) */
 static uint32_t win_at;         /* the colour window's bit table in the frame's words (maths.glsl); its first word is stored in the word before the rows table */
 
@@ -3228,7 +3230,8 @@ rr_cmd *eng_scene_draw(int program, rr_uniform **u)
 {
     rr_cmd *d = draw(program, u);
     rect_of(*u, 0.0f, 0.0f, (float)P->w, (float)P->h);
-    (*u)->f[4][0] = (*u)->f[4][1] = 1.0f;
+    (*u)->f[4][0] = scene_pass_sx;
+    (*u)->f[4][1] = scene_pass_sy;
     return d;
 }
 
@@ -3328,6 +3331,55 @@ static void enlarged(int32_t from, int across, int down)
     window_end();
 }
 
+static void emit_scene_pass_chain(const eng_scene_pass *const *act, size_t nact,
+                                  int32_t src_tex, int32_t who_tex, int first_wres)
+{
+    size_t i = 0, grp = 0;
+    while (i < nact) {
+        size_t j = i + 1, k;
+        while (j < nact && act[j]->in_place)
+            j++;
+        {
+            int last = (j == nact);
+            int wres = (grp == 0) ? first_wres : 1;
+            uint32_t dst_layer = (grp & 1) ? SCENE_PASS_PONG : SCENE_PASS_PING;
+            if (last) {
+                pass_begin(RR_TARGET_WINDOW, 0);
+                F->passes[F->npasses - 1].clear[3] = 1.0f;
+            } else {
+                pass_begin(RR_TARGET_SIDE, 0);
+                F->passes[F->npasses - 1].layer = dst_layer;
+                F->passes[F->npasses - 1].samples = 1;
+                F->passes[F->npasses - 1].clear[3] = 1.0f;
+            }
+            if (act[i]->in_place) {
+                rr_uniform *u;
+                rr_cmd *d = draw(RR_SHOW, &u);
+                d->space = RR_SPACE_TARGET;
+                d->tex[0] = src_tex;
+                for (k = i; k < j; k++)
+                    act[k]->emit(F, P, src_tex, who_tex, wres);
+            } else {
+                act[i]->emit(F, P, src_tex, who_tex, wres);
+                for (k = i + 1; k < j; k++)
+                    act[k]->emit(F, P, src_tex, who_tex, wres);
+            }
+            if (last) {
+                show_rects();
+                overlay_draws();
+                pass_end();
+            } else {
+                pass_end();
+                src_tex = RR_TEX_SIDE0 - (int32_t)dst_layer;
+            }
+            scene_pass_sx = scene_pass_sy = 1.0f;
+        }
+        i = j;
+        grp++;
+    }
+    scene_pass_sx = scene_pass_sy = 1.0f;
+}
+
 static void dots_picture(void)
 {
     const eng_scene_pass *act[8];
@@ -3341,6 +3393,7 @@ static void dots_picture(void)
     }
     if (nact) {
         size_t nfull = 0, fi;
+        int use_noted = layers_told();
         for (fi = 0; fi < nact; fi++)
             if (!act[fi]->in_place)
                 nfull++;
@@ -3348,10 +3401,10 @@ static void dots_picture(void)
         if (dots_only) {
             /* Picture shader (e.g. Cathode CRT) consumes DOTS_MAIN at picture dot resolution. */
             int32_t src_tex = RR_TEX_SIDE0 - DOTS_PASS_SRC;
-            int32_t who_tex = need_who ? RR_TEX_SIDE0 - DOTS_WHO : 0;
+            int32_t who_tex = need_who ? (use_noted ? src_tex : RR_TEX_SIDE0 - DOTS_WHO) : 0;
             size_t i = 0, grp = 0;
             dots_pass(DOTS_PASS_SRC, V_MAIN, P->w, 0);
-            if (need_who)
+            if (need_who && !use_noted)
                 dots_pass(DOTS_WHO, V_WHO, P->w, 0);
             while (i < nact) {
                 size_t j = i + 1;
@@ -3398,15 +3451,15 @@ static void dots_picture(void)
             enlarged(RR_TEX_SIDE0 - DOTS_MAIN, 1, 1);
             return;
         }
-        /* Direct presentation: first pass reads dot-res DOTS_MAIN (and DOTS_WHO) at window res;
+        /* Direct presentation: first pass reads dot-res DOTS_MAIN (with noting layer IDs in .a) at window res;
            in-place passes blend directly into the preceding pass's target with zero extra copies. */
         {
             int32_t src_tex = RR_TEX_SIDE0 - DOTS_MAIN;
-            int32_t who_dots = need_who ? RR_TEX_SIDE0 - DOTS_WHO : 0;
+            int32_t who_dots = need_who ? (use_noted ? src_tex : RR_TEX_SIDE0 - DOTS_WHO) : 0;
             int32_t who_win = 0;
             size_t i = 0, grp = 0;
             dots_pass(DOTS_MAIN, V_MAIN, P->w, 0);
-            if (need_who)
+            if (need_who && !use_noted)
                 dots_pass(DOTS_WHO, V_WHO, P->w, 0);
             if (nfull > 1) {
                 for (i = 1; i < nact; i++) {
@@ -3485,10 +3538,11 @@ static int times_of(double pixels, int dots)
         n--;
     return n < 1 ? 1 : n;
 }
+static int scene_points_raw(void);
 static int fine_times(int *across, int *down)
 {
     double x, y;
-    if (P->plain || whole_dots() || !eng_scene_points())     /* a plain picture is lists alone: it has no states to look at */
+    if (P->plain || whole_dots() || !scene_points_raw())     /* a plain picture is lists alone: it has no states to look at */
         return 0;
     dot_pixels(&x, &y);
     *across = times_of(x, P->w);
@@ -3568,12 +3622,12 @@ static void compose_scene(rr_frame *f, const eng_picture *p)
         target_pass(RR_TARGET_EXTRA1, V_AUX);
         pass_end();
     }
-    {
+    if (!fine_scene_passes) {
         const eng_scene_pass *act[8];
         int need_who = 0;
         size_t nact = collect_scene_passes(act, sizeof act / sizeof act[0], &need_who);
         if (nact) {
-            size_t nfull = 0, i = 0, grp = 0;
+            size_t nfull = 0, i = 0;
             for (i = 0; i < nact; i++)
                 if (!act[i]->in_place)
                     nfull++;
@@ -3601,55 +3655,18 @@ static void compose_scene(rr_frame *f, const eng_picture *p)
                     F->passes[F->npasses - 1].samples = 1;
                     pass_end();
                 }
-                i = 0;
-                while (i < nact) {
-                    size_t j = i + 1, k;
-                    while (j < nact && act[j]->in_place)
-                        j++;
-                    {
-                        int last = (j == nact);
-                        uint32_t dst_layer = (grp & 1) ? SCENE_PASS_PONG : SCENE_PASS_PING;
-                        if (last) {
-                            pass_begin(RR_TARGET_WINDOW, 0);
-                            F->passes[F->npasses - 1].clear[3] = 1.0f;
-                        } else {
-                            pass_begin(RR_TARGET_SIDE, 0);
-                            F->passes[F->npasses - 1].layer = dst_layer;
-                            F->passes[F->npasses - 1].samples = 1;
-                            F->passes[F->npasses - 1].clear[3] = 1.0f;
-                        }
-                        if (act[i]->in_place) {
-                            rr_uniform *u;
-                            rr_cmd *d = draw(RR_SHOW, &u);
-                            d->space = RR_SPACE_TARGET;
-                            d->tex[0] = src_tex;
-                            for (k = i; k < j; k++)
-                                act[k]->emit(F, P, src_tex, who_tex, 1);
-                        } else {
-                            act[i]->emit(F, P, src_tex, who_tex, 1);
-                            for (k = i + 1; k < j; k++)
-                                act[k]->emit(F, P, src_tex, who_tex, 1);
-                        }
-                        if (last) {
-                            show_rects();
-                            overlay_draws();
-                            pass_end();
-                        } else {
-                            pass_end();
-                            src_tex = RR_TEX_SIDE0 - (int32_t)dst_layer;
-                        }
-                    }
-                    i = j;
-                    grp++;
-                }
+                emit_scene_pass_chain(act, nact, src_tex, who_tex, 1);
                 return;
             }
         }
     }
     /* the window itself: the main screen, the black outside the part shown, the overlays */
+    noting = fine_scene_passes && layers_told();
     target_pass(RR_TARGET_WINDOW, V_MAIN);
+    noting = 0;
     show_rects();
-    overlay_draws();
+    if (!fine_scene_passes)
+        overlay_draws();
     pass_end();
 }
 
@@ -3683,10 +3700,10 @@ static int not_points(const eng_state *s)
     }
     return 0;
 }
-int eng_scene_points(void)
+static int scene_points_raw(void)
 {
     uint32_t i;
-    if (P->plain || P->interlace || P->obj_interlace || has_scene_passes() || any_state(not_points))
+    if (P->plain || P->interlace || P->obj_interlace || any_state(not_points))
         return 0;
     for (i = 0; i < P->nsprites; i++) {
         const nshvc_sprite *s = &P->sprites[i];
@@ -3694,6 +3711,10 @@ int eng_scene_points(void)
             return 0;
     }
     return 1;
+}
+int eng_scene_points(void)
+{
+    return !has_scene_passes() && scene_points_raw();
 }
 
 void eng_scene_raster(int w, int h, int points)
@@ -4017,13 +4038,23 @@ static int cells_plan(int across, int down)
     return 1;
 }
 
-/* and into the window: all of it by the stretches, and the pieces over that as they are */
-static void cells_show(int across, int down)
+/* the draws that enlarge a fine (celled or raster) picture into the current target; keep_alpha preserves noting layer IDs in .a */
+static void fine_draws(int celled, int across, int down, int keep_alpha)
 {
     rr_uniform *u;
     rr_cmd *d;
     int k;
-    window_begin();
+    if (!celled) {
+        d = draw(P_IMAGE_DOTS, &u);
+        rect_of(u, 0.0f, 0.0f, (float)P->w, (float)P->h);
+        u->f[4][0] = (float)across;
+        u->f[4][1] = (float)down;
+        u->i[0][0] = P->w * across;
+        u->i[0][1] = P->h * down;
+        u->i[7][2] = keep_alpha;
+        d->tex[0] = RR_TEX_SIDE0 - SCENE_MAIN;
+        return;
+    }
     for (k = 0; k < nareas; k++) {
         const int *r = areas[k].dots;
         d = draw(k ? P_IMAGE_DOTS : P_IMAGE_CELLS, &u);
@@ -4034,6 +4065,7 @@ static void cells_show(int across, int down)
         u->i[0][0] = P->w * across;
         u->i[0][1] = P->h * down;
         u->i[0][3] = -1;
+        u->i[7][2] = keep_alpha;
         d->tex[0] = RR_TEX_SIDE0 - (k ? SCENE_MAIN : DOTS_MAIN);
         if (k)
             continue;
@@ -4044,7 +4076,62 @@ static void cells_show(int across, int down)
         memcpy(u->i[2], cells[0].which, 8);
         memcpy(u->i[2] + 2, cells[1].which, 8);
     }
+}
+
+/* and into the window: all of it by the stretches, and the pieces over that as they are */
+static void cells_show(int across, int down)
+{
+    window_begin();
+    fine_draws(1, across, down, 0);
     window_end();
+}
+
+/* present a fine (cells_plan or 1x raster) scene through active composable scene passes (light2d, particles2d) */
+static void fine_present_passes(int celled, int across, int down)
+{
+    const eng_scene_pass *act[8];
+    int need_who = 0, use_noted = layers_told();
+    size_t nact = collect_scene_passes(act, sizeof act / sizeof act[0], &need_who);
+    size_t nfull = 0, i;
+    for (i = 0; i < nact; i++)
+        if (!act[i]->in_place)
+            nfull++;
+    if (nfull == 0 && !need_who) {
+        window_begin();
+        fine_draws(celled, across, down, 0);
+        for (i = 0; i < nact; i++)
+            act[i]->emit(F, P, 0, 0, 1);
+        window_end();
+        return;
+    }
+    if (!celled && use_noted && !act[0]->in_place) {
+        /* 1x sub-dot SCENE_MAIN already carries noted layer IDs in .a: sample it directly with sharp() and skip SCENE_PASS_SRC. */
+        int32_t src_tex = RR_TEX_SIDE0 - SCENE_MAIN;
+        int32_t who_tex = need_who ? src_tex : 0;
+        scene_passed = 1;
+        scene_pass_sx = (float)across;
+        scene_pass_sy = (float)down;
+        emit_scene_pass_chain(act, nact, src_tex, who_tex, 0);
+        return;
+    }
+    {
+        int32_t src_tex = RR_TEX_SIDE0 - SCENE_PASS_SRC;
+        int32_t who_tex = need_who ? (use_noted ? src_tex : RR_TEX_SIDE0 - SCENE_PASS_WHO) : 0;
+        scene_passed = 1;
+        pass_begin(RR_TARGET_SIDE, 0);
+        F->passes[F->npasses - 1].layer = SCENE_PASS_SRC;
+        F->passes[F->npasses - 1].samples = 1;
+        F->passes[F->npasses - 1].clear[3] = use_noted ? 0.0f : 1.0f;
+        fine_draws(celled, across, down, use_noted);
+        pass_end();
+        if (need_who && !use_noted) {
+            target_pass(RR_TARGET_SIDE, V_WHO);
+            F->passes[F->npasses - 1].layer = SCENE_PASS_WHO;
+            F->passes[F->npasses - 1].samples = 1;
+            pass_end();
+        }
+        emit_scene_pass_chain(act, nact, src_tex, who_tex, 1);
+    }
 }
 
 /* Every pass that draws a part of the scene at the window's size (the screens, the lists' sides, the window's own) is drawn at
@@ -4241,7 +4328,8 @@ void eng_compose(rr_frame *f, const eng_picture *p)
     int fine, celled = 0, across = 1, down = 1;       /* celled: a dot's stretches, and not all its pixels (cells_plan) */
     F = f;
     P = p;
-    raster_w = raster_h = raster_points = nareas = dots_only = apart = scene_passed = 0;
+    raster_w = raster_h = raster_points = nareas = dots_only = apart = scene_passed = fine_scene_passes = 0;
+    scene_pass_sx = scene_pass_sy = 1.0f;
     nany_seen = 0;
     fine = shader ? 0 : fine_times(&across, &down);
     if (shader)
@@ -4249,11 +4337,14 @@ void eng_compose(rr_frame *f, const eng_picture *p)
     else if (fine) {
         eng_scene_raster(p->w * across, p->h * down, 1);
         celled = cells_plan(across, down);
+        fine_scene_passes = has_scene_passes();
     }
     compose_scene(f, p);
     if (fine) {
         divert(1);
-        if (celled)
+        if (fine_scene_passes)
+            fine_present_passes(celled, across, down);
+        else if (celled)
             cells_show(across, down);
         else
             enlarged(RR_TEX_SIDE0 - SCENE_MAIN, across, down);

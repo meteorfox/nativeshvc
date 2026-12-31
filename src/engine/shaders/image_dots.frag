@@ -24,13 +24,19 @@ void main()
     }
     if ((w.x == 0.0 || w.x == 1.0) && (w.y == 0.0 || w.y == 1.0)) {
         o = texelFetch(tc0, clamp(k - 1 + ivec2(w), ivec2(0), last), 0);
-        if (u.i[7].y == 0)
+        if (u.i[7].y == 0 && u.i[7].z == 0)
             o.a = 1.0;
         return;
     }
     vec3 acc = vec3(0.0);
+    float a = 1.0;
+    ivec2 near_ij = ivec2(w.x < 0.5 ? 0 : 1, w.y < 0.5 ? 0 : 1);
     for (int j = 0; j < 2; j++)
-        for (int i = 0; i < 2; i++)
-            acc += texelFetch(tc0, clamp(k - 1 + ivec2(i, j), ivec2(0), last), 0).rgb * share(w, i, j);
-    o = vec4(acc, 1.0);
+        for (int i = 0; i < 2; i++) {
+            vec4 s = texelFetch(tc0, clamp(k - 1 + ivec2(i, j), ivec2(0), last), 0);
+            acc += s.rgb * share(w, i, j);
+            if (u.i[7].z != 0 && i == near_ij.x && j == near_ij.y)
+                a = s.a;
+        }
+    o = vec4(acc, a);
 }
