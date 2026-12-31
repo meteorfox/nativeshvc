@@ -229,15 +229,18 @@ float cloud_noise(vec2 p, vec2 period)
     return mix(mix(a, b, u2.x), mix(c, d, u2.x), u2.y);
 }
 
-/* Drifting soft cloud shadow density (0 = open sun, 1 = under billowy cloud bank), wrapping every 512 dots. */
+/* Drifting soft cloud shadow density (0 = open sun, 1 = under billowy cloud bank), wrapping every 512 dots.
+   Uses broad wind-swept cumulus banks (128x85 dot macro cells) with billowy sub-lobes and crisp sunlit gaps. */
 float eval_cloud_shadow(vec2 world_p)
 {
-    vec2 p1 = world_p * vec2(1.0 / 64.0, 12.0 / 512.0);
-    vec2 p2 = world_p * vec2(1.0 / 32.0, 24.0 / 512.0) + vec2(3.7, 5.1);
-    float n1 = cloud_noise(p1, vec2(8.0, 12.0));
-    float n2 = cloud_noise(p2, vec2(16.0, 24.0));
-    float n = n1 * 0.68 + n2 * 0.32;
-    return smoothstep(0.46, 0.84, n);
+    vec2 p1 = vec2(world_p.x * (4.0 / 512.0), (world_p.y + world_p.x * (1.0 / 3.0)) * (6.0 / 512.0));
+    vec2 p2 = vec2(world_p.x * (8.0 / 512.0), (world_p.y + world_p.x * (1.0 / 3.0)) * (12.0 / 512.0)) + vec2(3.7, 5.1);
+    vec2 p3 = world_p * vec2(16.0 / 512.0, 24.0 / 512.0) + vec2(7.3, 1.9);
+    float n1 = cloud_noise(p1, vec2(4.0, 6.0));
+    float n2 = cloud_noise(p2, vec2(8.0, 12.0));
+    float n3 = cloud_noise(p3, vec2(16.0, 24.0));
+    float n = n1 * 0.64 + n2 * 0.26 + n3 * 0.10;
+    return smoothstep(0.48, 0.62, n);
 }
 
 /* Detects authentic SNES marine/river water pixels while rejecting royal-blue roofs (low G/B) and pale sky. */
@@ -580,8 +583,9 @@ void main()
 
         /* 1. Directional Light (Sun / Moon / Sky) */
         float shadow_floor = 1.0;
+        float cloud_block = clamp(cloud_mask * cloud_shadow_amt * 2.20, 0.0, 0.96);
         if (dir_intensity > 0.001) {
-            float dir_vis = 1.0 - cloud_mask * cloud_shadow_amt * 0.85;
+            float dir_vis = 1.0 - cloud_block;
             float dir_sh = 0.0;
             if (recv_shadow && dir_casts) {
                 vec2 sdir = -dir_vec;
@@ -607,7 +611,7 @@ void main()
 
             if (rim_edge > 0.01) {
                 float facing = max(dot(rim_normal, dir_vec), 0.0);
-                rim_add += dir_col * (facing * dir_intensity * rim_strength * rim_edge * 0.55);
+                rim_add += dir_col * (facing * dir_intensity * (1.0 - cloud_block) * rim_strength * rim_edge * 0.55);
             }
         }
 
@@ -904,15 +908,16 @@ void main()
             total_light *= ao * shadow_floor;
         }
 
-        /* Apply cool atmospheric cloud-shadow tint across terrain and grounded sprites */
+        /* Apply cool atmospheric cloud-shadow tint across terrain and grounded sprites (linear-space calibrated) */
         if (cloud_mask > 0.001) {
-            vec3 cloud_tint = mix(vec3(1.0), vec3(0.62, 0.70, 0.84), cloud_mask * cloud_shadow_amt * 0.54);
+            float cstr = clamp(cloud_mask * cloud_shadow_amt * 1.85, 0.0, 0.92);
+            vec3 cloud_tint = mix(vec3(1.0), vec3(0.22, 0.30, 0.46), cstr);
             total_light *= cloud_tint;
         }
 
         /* Classic 16-bit 2-frame stepped specular glints on sunlit water & shorelines (dimmed under clouds) */
         if (water_shimmer_amt > 0.001 && !is_sprite && (layer_bit & shadow_mask) != 0u) {
-            float sun_open = clamp(1.0 - cloud_mask * cloud_shadow_amt * 0.85, 0.12, 1.0);
+            float sun_open = clamp(1.0 - cloud_mask * cloud_shadow_amt * 2.20, 0.06, 1.0);
             vec2 glint = eval_water_glint(last, col, floor(base_p) + 0.5, map_offset, step_px,
                                           time_sec, sun_open, water_shimmer_amt);
             if (glint.x > 0.001) {
