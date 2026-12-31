@@ -35,10 +35,28 @@ static inline void rr_lights_fit(rr_frame *f, float aspect, int ow, int oh)
     rr_view(aspect, ow, oh, &x, &y, &w, &h);
     for (p = 0; p < f->npasses; p++)
         if (f->passes[p].target == RR_TARGET_LIGHT && !f->passes[p].width) {
+            const uint32_t parts = f->passes[p].height ? f->passes[p].height : 1;
             f->passes[p].width = (uint32_t)w;
-            f->passes[p].height = (uint32_t)h;
+            f->passes[p].height = f->passes[p].rows ? f->passes[p].rows : ((uint32_t)h + parts - 1) / parts;
         }
 }
+
+/* the size of a picture that goes into no window, and its shape: a frame's that is tried, else RR_SIZE's, else its own units, filled */
+static inline void rr_unshown(const rr_frame *f, int *w, int *h, float *aspect)
+{
+    const char *e = getenv("RR_SIZE");
+    *w = f->try_w ? f->try_w : f->width;
+    *h = f->try_w ? f->try_h : f->height;
+    if (f->try_w)
+        return;
+    if (e)
+        sscanf(e, "%dx%d", w, h);
+    else
+        *aspect = 0;
+}
+
+/* whether a pass is left out for when it is run (rr_pass.when). read: the frame is run again for a game to read the picture of a window */
+static inline int rr_not_now(const rr_pass *p, int read) { return p->when == (read ? RR_SHOWN : RR_READ); }
 
 /* a rectangle in units of a uw x uh space shown in view (vx, vy, vw, vh), as
    whole target pixels: each edge at the pixel whose centre it passes */
@@ -56,21 +74,32 @@ static inline void rr_scissor(const float r[4], int uw, int uh, int vx, int vy, 
     if (*y1 < *y0) *y1 = *y0;
 }
 
+/* a draw's rectangle, whole pixels of its target, kept to the part of it the draw is for (rr_cmd.only); 0 when nothing is left */
+static inline int rr_only(const rr_cmd *c, int *x0, int *y0, int *x1, int *y1)
+{
+    if (c->only[2]) {
+        if (*x0 < c->only[0]) *x0 = c->only[0];
+        if (*y0 < c->only[1]) *y0 = c->only[1];
+        if (*x1 > c->only[2]) *x1 = c->only[2];
+        if (*y1 > c->only[3]) *y1 = c->only[3];
+    }
+    return *x0 < *x1 && *y0 < *y1;
+}
+
 /* What the window can show of a picture shader's picture this frame. wide: the display takes light above its white, so the
    window is made of floats (its colour space `code`'s, below) while the shader is on it; any other picture's window, and one a
    game reads, is as it ever was. code, how its last program writes a colour: 0 as a voltage, 1 as scRGB with white at `white`, 2 a
-   test's (RR_HDR=N with no window: a display that shows N times its white, dimmed N times to be read). scans: the beam may
-   cross the screen in steps (cathode.c scan_step), which a picture a game reads never shows. curve: how that display turns
+   test's (RR_HDR=N with no window: a display that shows N times its white, dimmed N times to be read). curve: how that display turns
    a voltage to light, 1 sRGB's own curve, 0 a power of 2.2 */
 typedef struct {
     int wide, code;
     float headroom, white;
-    int scans, curve;
+    int curve;
 } rr_glow;
 
 static inline rr_glow rr_glow_of(const rr_frame *f, int windowed, int code)
 {
-    rr_glow g = { 0, 0, 1.0f, 1.0f, 0, 0 };
+    rr_glow g = { 0, 0, 1.0f, 1.0f, 0 };
     const rr_pass *last = f->npasses ? &f->passes[f->npasses - 1] : NULL;
     const char *e = getenv("RR_HDR");
     float forced = e ? (float)atof(e) : 0.0f;
@@ -81,11 +110,10 @@ static inline rr_glow rr_glow_of(const rr_frame *f, int windowed, int code)
         if (forced > 1.0f) {
             g.code = 2;
             g.headroom = forced;
+            g.white = powf(1.0f / forced, 1.0f / 2.2f);
         }
-        g.scans = getenv("RR_SCAN") != NULL;
         return g;
     }
-    g.scans = 1;
 #ifdef __APPLE__
     g.curve = 1;                    /* the layer is sRGB, and the system shows it as that on any screen */
 #endif
@@ -126,13 +154,11 @@ static inline void rr_place(rr_uniform *u, const rr_cmd *c, float aspect, int ow
     u->i[6][0] = ow;
     u->i[6][1] = oh;
     u->i[6][2] = u->i[6][3] = code;
-    if (rr_picture_shader_last(c->program) || c->program == RR_CATHODE_TUBE) {
+    if (rr_picture_shader_lit(c->program)) {
         u->f[6][0] = g.headroom;
         u->f[6][1] = g.white;
         u->f[6][2] = (float)g.code;
         u->f[6][3] = (float)g.curve;
-        if (!g.scans)
-            u->f[5][2] = 0.0f;
     }
 }
 

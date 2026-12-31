@@ -22,7 +22,7 @@ have_dxc=1
 command -v "$DXC" >/dev/null || have_dxc=
 [ -n "$have_dxc" ] || echo "shaders/build.sh: warning: dxc is not installed: $here/../d3d12/rr_dxil.h is left as it was, out of date" >&2
 # in rr.h's order: the engine's programs (engine/shaders/programs.h), then the renderer's own, then the engine's later ones
-programs="$engine/fill $engine/tiles $engine/blocks $engine/mode7 $engine/sprites $engine/image $engine/list $engine/lines $engine/field $engine/plane $engine/tint $engine/overlay $engine/placed $engine/tiles_solid $engine/sprites_solid $engine/sprites_p2 $engine/sprites_solid_p2 $engine/list_mesh $engine/straight $here/show $here/mips $here/mips_layer $engine/image_dots $cathode/lines $cathode/video $cathode/gun $cathode/glass $cathode/screen $here/show_peel $cathode/veil $cathode/dots $cathode/weave $cathode/wave $cathode/laid $cathode/woven $cathode/tube $engine/light2d $engine/particles2d"
+programs="$engine/fill $engine/tiles $engine/blocks $engine/mode7 $engine/sprites $engine/image $engine/list $engine/lines $engine/field $engine/plane $engine/tint $engine/overlay $engine/placed $engine/tiles_solid $engine/sprites_solid $engine/sprites_p2 $engine/sprites_solid_p2 $engine/list_mesh $engine/straight $here/show $here/mips $here/mips_layer $engine/image_dots $cathode/lines $cathode/video $cathode/gun $cathode/glass $cathode/screen $here/show_peel $cathode/veil $cathode/dots $cathode/weave $cathode/wave $cathode/laid $cathode/woven $cathode/tube $cathode/beam $cathode/scan $engine/image_cells $engine/light2d $engine/particles2d"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 spv=$here/../vulkan/rr_spv.h
@@ -62,15 +62,6 @@ for p in $programs; do
   done
   echo "/* $n: $name */" >> "$spv"
   n=$((n + 1))
-done
-# Vulkan's alone: tile layers, mosaic and Mode 7's plane as rectangles, for the GPUs that lose their instances (rr_vulkan.c, powervr)
-for p in tiles_flat blocks_flat plane_flat; do
-  for st in vert frag; do
-    s=vs; d=
-    [ $st = frag ] && { s=fs; d=-DFRAG; }
-    glslangValidator -V $d -I"$engine" --vn "k_${p}_$s" -o "$tmp/flat.h" "$engine/$p.$st" > /dev/null
-    sed -n '/^const uint32_t/,$p' "$tmp/flat.h" | sed 's/^const/static const/' >> "$spv"
-  done
 done
 for f in "$spv" "$msl" "$dxil" "$hlsl"; do
   [ "$f" != "$dxil" ] || [ -n "$have_dxc" ] || continue

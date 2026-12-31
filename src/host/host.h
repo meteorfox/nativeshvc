@@ -120,7 +120,7 @@ void *host_window_handle(void);
 /* 1 when the renderer draws on a window, whether there now or not (Android's
    comes and goes with the app; one may be absent when the renderer opens) */
 int  host_windowed(void);
-/* the renderer's hold on the window, from any one thread at a time: take
+/* the renderer's hold on the window, from any thread, on iOS from two at once (rr_scan.h): take
    gives the window to draw into now (NULL: none, nothing is shown) and that
    window's size in pixels, read with it (w and h may be NULL), and keeps it
    as it is until give; give says which window the renderer still keeps
@@ -157,6 +157,18 @@ typedef struct {
 void host_display_light(host_light *l);
 /* the refreshes a second of the display the window is on now; 0 where it is not known, or changes with what is shown (any thread) */
 double host_display_hz(void);
+/* the refreshes a second that display is at now, as the system has it, never measured from the pictures; 0 not known (any thread) */
+double host_display_rate(void);
+/* that display's size in pixels as a window filling it has them, 0 not known (any thread) */
+void host_display_pixels(int *w, int *h);
+/* 1 on a phone or a tablet. They are shown 60 pictures a second, in step with the display, and no beam: few hold 120 for long,
+   by their heat and their battery */
+int host_phone(void);
+#if defined(__ANDROID__)
+/* the render thread, before it asks for an image to show: until the refresh that the next picture is due at */
+void host_turn_wait(void);
+void host_turn_ask(void *window);       /* and once it has made a swapchain on this one: it is asked to be shown at 60 */
+#endif
 /* full screen: the window filling the display it is on, or a window.
    host_full_screen_switch: 1 when the window can be switched (the desktop
    hosts; iOS and Android, where the system decides, and host/null 0), from

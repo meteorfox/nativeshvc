@@ -22,11 +22,13 @@
 #include <android/log.h>
 #endif
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "rr.h"
 #include "rr_window.h"
+#include "rr_scan.h"
 #include "rr_spv.h"
 #include "host.h"
 #include "../../engine/shaders/programs.h"
@@ -48,7 +50,7 @@ void *host_vulkan_loader(void);
     X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw) \
     X(vkCmdSetStencilReference) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetDepthBias) X(vkCmdBlitImage) X(vkCmdClearColorImage) \
     X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdPipelineBarrier) X(vkQueueSubmit) X(vkQueueWaitIdle) \
-    X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore) \
+    X(vkCreateFence) X(vkDestroyFence) X(vkGetFenceStatus) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore) \
     X(vkDeviceWaitIdle) X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) \
     X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) \
     X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkDestroySurfaceKHR)
@@ -61,11 +63,6 @@ VK_FUNCS(X)
 
 typedef struct { const void *vs; size_t vs_size; const void *fs; size_t fs_size; } Program;
 static const Program programs[RR_PROGRAMS] = { RR_PROGRAM_TABLE };
-static const Program flat_programs[] = {        /* powervr's own: PROGRAMS */
-    { k_tiles_flat_vs, sizeof k_tiles_flat_vs, k_tiles_flat_fs, sizeof k_tiles_flat_fs },
-    { k_blocks_flat_vs, sizeof k_blocks_flat_vs, k_blocks_flat_fs, sizeof k_blocks_flat_fs },
-    { k_plane_flat_vs, sizeof k_plane_flat_vs, k_plane_flat_fs, sizeof k_plane_flat_fs },
-};
 
 #define MAX_TEXTURES 16384
 #define MAX_SHADERS 256
@@ -94,7 +91,8 @@ typedef struct {
 #define FRAMES 2
 typedef struct { VkImageView v[RR_TEX_SLOTS]; VkDescriptorSet s; int used; } SetSlot;
 typedef struct {
-    VkCommandBuffer cmd;
+    VkCommandBuffer cmd, *more;         /* more: a frame's that is sent a pass at a time (scan_piece) */
+    size_t nmore, cap_more;
     VkFence fence;
     VkSemaphore acquire;
     Buf ubuf, dbuf, staging;
@@ -112,29 +110,20 @@ typedef struct {
 
 /* what a pass draws into: the multisampled screens with depth and stencil, an
    8-bit or 32-bit integer texture, a colour texture or the picture, or the
-   window (a screen in the swapchain's format) */
-enum { KIND_SCREEN, KIND_INDEX, KIND_INDEX32, KIND_COLOUR, KIND_WINDOW, KIND_OWN, KIND_LIGHT, KINDS };   /* KIND_OWN: a side target with a depth of its own (rr_pass.depth_own) */
+   window (a screen in the swapchain's format), or straight into its images (the pass every refresh has) */
+enum { KIND_SCREEN, KIND_INDEX, KIND_INDEX32, KIND_COLOUR, KIND_WINDOW, KIND_OWN, KIND_LIGHT, KIND_SCAN, KINDS };   /* KIND_OWN: a side target with a depth of its own (rr_pass.depth_own) */
 
 static VkInstance inst;
 static VkPhysicalDevice phys;
 static VkDevice dev;
 static VkQueue queue;
 static uint32_t family;
+static host_mutex *turn;                /* the queue's: two threads send to it while a pass is run at every refresh (scan_thread) */
+static atomic_int scan_bad;             /* found by that thread: the swapchain no longer fits: 1, or 2 where its surface is lost */
 static VkFormat depth_format;
+static uint32_t shift_bits, sub_bits;    /* the parts of a pixel a viewport is placed by, and a corner (rr_shifts) */
+static int twice_fits;                  /* it has viewports of twice the largest target the engine moves draws in (compose.c FINE_MOST) */
 static int have_d32;                    /* a 32-bit float depth attachment (rr_depth_own) */
-/* an Imagination (PowerVR) GPU. On Pixel 10 and 11 phones (driver 6967606) passes with an instance a tile, most of them put
-   nowhere by the vertex stage, lost runs of their tiles and hung the GPU for seconds: window-sized ones of 65,000 to 94,000
-   vertices on all three phones measured, smaller ones on two. A window-sized pass of 1,400 ran at full speed. So what has an
-   instance a tile is drawn there as rectangles whose fragment stage finds the tiles (flat_of), the same picture for a hundredth of the
-   vertices. The rest is as it was where those phones drew right: no image is in lazily allocated memory or, drawn and read,
-   compressed (image_make_layers), and no program writes a sample mask where there is one sample to a pixel (shader_unmasked) */
-static int powervr;
-#define VENDOR_IMAGINATION 0x1010
-/* an NVIDIA GPU. On a GTX 1080 Ti (driver 582.28) a pass that cleared a one-sample depth and stencil, drew nothing and let
-   them go wrote past the end of their memory, and the GPU was lost: Cathode's surround, every picture. That pass
-   has no depth now (flat_pass). In those that need one it is kept after the pass, with which that GPU ran on too */
-static int nvidia;
-#define VENDOR_NVIDIA 0x10DE
 static VkSurfaceKHR surface;
 static VkSwapchainKHR swapchain;
 static VkFormat sc_format;
@@ -143,7 +132,8 @@ static int have_spaces;                 /* VK_EXT_swapchain_colorspace: a surfac
 /* the swapchain's images, as many as it made; sc_done each one's: its frame drawn, for its present */
 static VkImage *sc_img;
 static VkImageView *sc_view;
-static VkFramebuffer *sc_fb;
+static VkFramebuffer *sc_fb, *sc_scan_fb;       /* sc_scan_fb: of the image alone (KIND_SCAN), while sc_scan */
+static int sc_scan;                     /* made for a pass that every refresh has: one image more, so that a refresh can wait to be shown */
 static VkSemaphore *sc_done;
 static uint32_t sc_n, sc_cap;           /* images; semaphores made */
 static int sc_ok;                       /* a swapchain for the window as it is */
@@ -158,7 +148,7 @@ static int sc_turning;                  /* frames in a row the surface gave the 
 static int sc_iw, sc_ih;                /* the images', in the display's own orientation */
 static int sc_turns;                    /* quarter turns clockwise the picture is given in them */
 /* render passes, [load]: cleared, or what it held kept; the window's is in the swapchain's format */
-static VkRenderPass rp_screen, rp_colour[2], rp_index[2], rp_index32[2], rp_window;
+static VkRenderPass rp_screen, rp_colour[2], rp_index[2], rp_index32[2], rp_window, rp_scan;
 static VkRenderPass rp_side[5], rp_own[5];   /* by log2 of the samples; rp_own: a depth of 32-bit float, no stencil */         /* a side target's, by log2 of its samples: made when first used; [0] one sample, no resolve */
 static int pass_samples, samples_have;  /* the screens' samples a pixel; the counts the device has (a bit each) */
 static VkDescriptorSetLayout set_layout;
@@ -168,9 +158,7 @@ static VkCommandPool cmd_pool;
 static Frame frames[FRAMES];
 static Frame *F = &frames[0];           /* the frame being recorded, or read: the last one run */
 static VkCommandBuffer cmd;             /* its commands */
-enum { TILES_FLAT = RR_PROGRAMS, BLOCKS_FLAT, PLANE_FLAT, PROGRAMS };     /* powervr's own, after every backend's (flat_of) */
-static VkShaderModule vert_mod[PROGRAMS], frag_mod[PROGRAMS], game_mods[MAX_SHADERS];
-static VkShaderModule frag_unmasked[PROGRAMS], game_unmasked[MAX_SHADERS];   /* powervr: those that write a sample mask, without it */
+static VkShaderModule vert_mod[RR_PROGRAMS], frag_mod[RR_PROGRAMS], game_mods[MAX_SHADERS];
 static Image tex[MAX_TEXTURES];
 static Image none_colour, none_index, none_array;
 /* the screens by index: 0 the frame, 1 and 2 the extra targets, 3 and on the side targets (RR_SIDES); each resolved
@@ -187,7 +175,7 @@ static VkFramebuffer screen_fb[SCREENS], screen_flat[SCREENS];     /* screen_fla
 static int screen_w[SCREENS], screen_h[SCREENS], screen_samp[SCREENS], screen_own[SCREENS];
 static int screen_sized[SCREENS];       /* a side target made at a size of its own (rr_pass.width), not the window's */
 static Image light[RR_LIGHTS];           /* the light targets */
-static VkRenderPass rp_light;           /* made when first used */
+static VkRenderPass rp_light[1 + RR_LIGHTS_AT_ONCE];    /* of so many targets; made when first used */
 static uint64_t screen_used[SCREENS], light_used[RR_LIGHTS], picture_used, frame_no;
 static Buf readback;
 static int last_w, last_h, ever;
@@ -283,72 +271,6 @@ static VkShaderModule shader(const void *code, size_t bytes)
     return vkCreateShaderModule(dev, &ci, NULL, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
 }
 
-/* a fragment program's module without its writes to gl_SampleMask, for a target of one sample: there a program that
-   covers less than half a pixel has discarded it, and any other covers the one sample, so the mask says nothing.
-   None where the program writes no mask, or does anything with it but write it */
-static VkShaderModule shader_unmasked(const void *code, size_t bytes)
-{
-    enum { NAME = 5, ENTRY = 15, VARIABLE = 59, LOAD = 61, STORE = 62, CHAIN = 65, DECORATE = 71, BUILTIN = 11, SAMPLE_MASK = 20, OUTPUT = 3 };
-    const uint32_t *in = (const uint32_t *)code;
-    size_t n = bytes / 4, i, k, len, at = 5;
-    uint32_t mask = 0, *out;
-    uint8_t *gone;                      /* by id: the mask, and the pointers into it */
-    VkShaderModule m = VK_NULL_HANDLE;
-    if (n < 5)
-        return m;
-    for (i = 5; i < n; i += len) {
-        if (!(len = in[i] >> 16) || i + len > n)
-            return m;
-        if ((in[i] & 0xFFFF) == DECORATE && len == 4 && in[i + 2] == BUILTIN && in[i + 3] == SAMPLE_MASK)
-            mask = in[i + 1];
-    }
-    if (!mask || mask >= in[3])
-        return m;
-    out = (uint32_t *)malloc(bytes);
-    gone = (uint8_t *)calloc(in[3], 1);
-    if (!out || !gone)
-        exit(70);
-    gone[mask] = 1;
-    memcpy(out, in, 5 * sizeof *out);
-    for (i = 5; i < n; i += len) {
-        uint32_t op = in[i] & 0xFFFF;
-        len = in[i] >> 16;
-        if ((op == NAME || op == DECORATE || op == STORE) && gone[in[i + 1]])
-            continue;
-        if (op == VARIABLE && gone[in[i + 2]]) {
-            if (in[i + 3] != OUTPUT)
-                goto done;
-            continue;
-        }
-        if (op == CHAIN && gone[in[i + 3]]) {
-            gone[in[i + 2]] = 1;
-            continue;
-        }
-        if (op == LOAD && gone[in[i + 3]])
-            goto done;
-        if (op == ENTRY) {
-            /* its name, to the word with the 0 that ends it, then the variables it uses */
-            size_t start = at;
-            for (k = 3; k < len && (in[i + k] >> 24); k++)
-                ;
-            memcpy(out + at, in + i, (k + 1) * sizeof *out);
-            at += k + 1;
-            for (k++; k < len; k++)
-                if (in[i + k] != mask)
-                    out[at++] = in[i + k];
-            out[start] = (uint32_t)(at - start) << 16 | ENTRY;
-            continue;
-        }
-        memcpy(out + at, in + i, len * sizeof *out);
-        at += len;
-    }
-    m = shader(out, at * 4);
-done:
-    free(out);
-    free(gone);
-    return m;
-}
-
 /* an image destroyed now, with its views and framebuffers */
 static void image_destroy(Image *t)
 {
@@ -436,7 +358,7 @@ static int levels_of(int w, int h)
     return n;
 }
 
-/* an image; transient ones (never kept past their pass) in lazily allocated memory where the GPU has it (but powervr) */
+/* an image; transient ones (never kept past their pass) in lazily allocated memory where the GPU has it */
 static void image_make_layers(Image *t, VkFormat f, int w, int h, int samples, int levels, int layers, int array, VkImageUsageFlags usage,
                               VkImageAspectFlags aspect)
 {
@@ -445,10 +367,6 @@ static void image_make_layers(Image *t, VkFormat f, int w, int h, int samples, i
     VkMemoryRequirements r;
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     VkResult e;
-    if (powervr)
-        usage &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
-    if (powervr && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && (usage & VK_IMAGE_USAGE_SAMPLED_BIT))
-        ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;      /* that driver keeps such an image uncompressed */
     image_free(t);
     ci.imageType = VK_IMAGE_TYPE_2D;
     ci.format = f;
@@ -627,18 +545,22 @@ static void clear_new(VkImage i)
    if `screen` is 1, with depth and stencil and no resolve if 2 (one sample,
    drawn straight into its image); what came before it is done before it, and
    it before what follows */
-static VkRenderPass render_pass_d(VkFormat f, int samples, int screen, VkAttachmentLoadOp load, VkImageLayout initial, VkImageLayout final, VkFormat dfmt)
+static VkRenderPass render_pass_d(VkFormat f, int samples, int screen, VkAttachmentLoadOp load, VkImageLayout initial, VkImageLayout final, VkFormat dfmt,
+                                  int colours)
 {
     VkAttachmentDescription a[3];
-    VkAttachmentReference cr = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }, dr = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
+    VkAttachmentReference cr[RR_LIGHTS_AT_ONCE], dr = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
                           rr = { 2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     VkSubpassDescription sp;
     VkSubpassDependency deps[2];
     VkRenderPassCreateInfo ci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
     VkRenderPass rp;
+    int k;
     memset(a, 0, sizeof a);
     memset(&sp, 0, sizeof sp);
     memset(deps, 0, sizeof deps);
+    for (k = 0; k < RR_LIGHTS_AT_ONCE; k++)
+        cr[k] = (VkAttachmentReference){ (uint32_t)k, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
     a[0].format = f;
     a[0].samples = (VkSampleCountFlagBits)samples;
     a[0].loadOp = load;
@@ -648,13 +570,15 @@ static VkRenderPass render_pass_d(VkFormat f, int samples, int screen, VkAttachm
     a[0].initialLayout = screen ? VK_IMAGE_LAYOUT_UNDEFINED : initial;
     a[0].finalLayout = screen == 1 ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : final;
     sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sp.colorAttachmentCount = 1;
-    sp.pColorAttachments = &cr;
+    sp.colorAttachmentCount = (uint32_t)colours;
+    sp.pColorAttachments = cr;
+    for (k = 1; k < colours; k++)          /* only a light target's has more, and no screen (light_pass) */
+        a[k] = a[0];
     if (screen) {
         a[1].format = dfmt;
         a[1].samples = (VkSampleCountFlagBits)samples;
         a[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        a[1].storeOp = nvidia && screen == 2 ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         a[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         a[1].stencilStoreOp = a[1].storeOp;
         a[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -684,7 +608,7 @@ static VkRenderPass render_pass_d(VkFormat f, int samples, int screen, VkAttachm
     deps[1].dstStageMask = ALL_STAGES;
     deps[1].srcAccessMask = ALL_WRITES & ~VK_ACCESS_TRANSFER_WRITE_BIT;
     deps[1].dstAccessMask = ALL_READS;
-    ci.attachmentCount = screen == 1 ? 3 : screen == 2 ? 2 : 1;
+    ci.attachmentCount = screen == 1 ? 3 : screen == 2 ? 2 : (uint32_t)colours;
     ci.pAttachments = a;
     ci.subpassCount = 1;
     ci.pSubpasses = &sp;
@@ -697,10 +621,12 @@ static VkRenderPass render_pass_d(VkFormat f, int samples, int screen, VkAttachm
 
 static VkRenderPass render_pass(VkFormat f, int samples, int screen, VkAttachmentLoadOp load, VkImageLayout initial, VkImageLayout final)
 {
-    return render_pass_d(f, samples, screen, load, initial, final, depth_format);
+    return render_pass_d(f, samples, screen, load, initial, final, depth_format, 1);
 }
 
 int rr_depth_own(void) { return have_d32; }
+int rr_shifts(void) { return shift_bits >= 8 && sub_bits >= 8; }
+static int twice(const rr_pass *ps, const rr_cmd *c) { return twice_fits && rr_twice(ps, c); }
 int rr_depth_float(void) { return depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT; }
 
 static int integer_kind(int kind) { return kind == KIND_INDEX || kind == KIND_INDEX32; }
@@ -732,28 +658,35 @@ static VkRenderPass own_pass(int samples)
     int i = samples == 1 ? 0 : samples == 2 ? 1 : samples == 4 ? 2 : samples == 8 ? 3 : 4;
     if (!rp_own[i])
         rp_own[i] = render_pass_d(COLOUR, samples, samples == 1 ? 2 : 1, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED,
-                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_D32_SFLOAT);
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_FORMAT_D32_SFLOAT, 1);
     return rp_own[i];
 }
 
-/* a light target's: 16-bit floats, wholly drawn each time */
-static VkRenderPass light_pass(void)
+/* a light target's, or `n` of them filled at once, wholly drawn each time: of 16-bit floats, or packed (n 0) */
+#define PACKED VK_FORMAT_A2B10G10R10_UNORM_PACK32
+static VkRenderPass light_pass(int n)
 {
-    if (!rp_light)
-        rp_light = render_pass(VK_FORMAT_R16G16B16A16_SFLOAT, 1, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    return rp_light;
+    if (!n && !rp_light[RR_LIGHTS_AT_ONCE])
+        rp_light[RR_LIGHTS_AT_ONCE] = render_pass_d(PACKED, 1, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED,
+                                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depth_format, 1);
+    if (!n)
+        return rp_light[RR_LIGHTS_AT_ONCE];
+    if (!rp_light[n - 1])
+        rp_light[n - 1] = render_pass_d(VK_FORMAT_R16G16B16A16_SFLOAT, 1, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED,
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depth_format, n);
+    return rp_light[n - 1];
 }
 
-static VkRenderPass pass_of_kind(int kind, int samples)
+static VkRenderPass pass_of_kind(int kind, int samples, int fills)
 {
     switch (kind) {
-    case KIND_LIGHT: return light_pass();
+    case KIND_LIGHT: return light_pass(fills);
     case KIND_OWN: return own_pass(samples);
     case KIND_SCREEN: return samples == pass_samples ? rp_screen : side_pass(samples);
     case KIND_INDEX: return rp_index[0];
     case KIND_INDEX32: return rp_index32[0];
     case KIND_WINDOW: return rp_window;
+    case KIND_SCAN: return rp_scan;
     default: return rp_colour[0];
     }
 }
@@ -802,7 +735,7 @@ static VkPipeline pipe_of(int program, int fshader, int blend, int depth, int st
     VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
     VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
     VkPipelineDepthStencilStateCreateInfo dsi = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
-    VkPipelineColorBlendAttachmentState ba;
+    VkPipelineColorBlendAttachmentState ba[RR_LIGHTS_AT_ONCE];
     VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
     VkDynamicState dyn[6] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                               VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_DEPTH_BIAS };
@@ -811,6 +744,8 @@ static VkPipeline pipe_of(int program, int fshader, int blend, int depth, int st
     VkStencilOpState so;
     VkPipeline p = VK_NULL_HANDLE;
     VkShaderModule fs = fshader ? game_mods[fshader] : frag_mod[program];
+    const int fills = kind == KIND_LIGHT ? rr_picture_shader_fills(program) : 1;
+    int k;
     if (slot->used)
         return slot->p;
     slot->used = 1;
@@ -837,8 +772,6 @@ static VkPipeline pipe_of(int program, int fshader, int blend, int depth, int st
     rs.depthBiasEnable = (rast & 8) != 0;
     rs.lineWidth = 1;
     ms.rasterizationSamples = kind == KIND_SCREEN || kind == KIND_OWN ? (VkSampleCountFlagBits)samples : kind == KIND_WINDOW ? (VkSampleCountFlagBits)pass_samples : VK_SAMPLE_COUNT_1_BIT;
-    if (ms.rasterizationSamples == VK_SAMPLE_COUNT_1_BIT && (fshader ? game_unmasked[fshader] : frag_unmasked[program]))
-        st[1].module = fshader ? game_unmasked[fshader] : frag_unmasked[program];
     memset(&so, 0, sizeof so);
     so.failOp = so.passOp = so.depthFailOp = VK_STENCIL_OP_KEEP;
     so.compareOp = VK_COMPARE_OP_EQUAL;
@@ -855,9 +788,10 @@ static VkPipeline pipe_of(int program, int fshader, int blend, int depth, int st
     dsi.stencilTestEnable = stencil != RR_STENCIL_OFF && kind != KIND_OWN;
     dsi.front = dsi.back = so;
     dsi.maxDepthBounds = 1;
-    blend_of(&ba, blend, kind);
-    cb.attachmentCount = 1;
-    cb.pAttachments = &ba;
+    for (k = 0; k < fills; k++)
+        blend_of(&ba[k], blend, kind);
+    cb.attachmentCount = (uint32_t)fills;
+    cb.pAttachments = ba;
     ds.dynamicStateCount = rs.depthBiasEnable ? 6 : 5;
     ds.pDynamicStates = dyn;
     ci.stageCount = 2;
@@ -871,7 +805,7 @@ static VkPipeline pipe_of(int program, int fshader, int blend, int depth, int st
     ci.pColorBlendState = &cb;
     ci.pDynamicState = &ds;
     ci.layout = layout;
-    ci.renderPass = pass_of_kind(kind, samples);
+    ci.renderPass = pass_of_kind(kind, samples, kind == KIND_LIGHT && rr_picture_shader_packs(program) ? 0 : fills);
     if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &p) != VK_SUCCESS) {
         fprintf(stderr, "rr: vulkan: pipeline %d could not be made\n", program);
         p = VK_NULL_HANDLE;
@@ -885,7 +819,7 @@ static void pipes_drop_window(void)
 {
     size_t i;
     for (i = 0; i < cap_pipes; i++)
-        if (pipes[i].used && ((pipes[i].key >> 32) & 0xFF) == KIND_WINDOW) {
+        if (pipes[i].used && (((pipes[i].key >> 32) & 0xFF) == KIND_WINDOW || ((pipes[i].key >> 32) & 0xFF) == KIND_SCAN)) {
             if (pipes[i].p)
                 vkDestroyPipeline(dev, pipes[i].p, NULL);
             pipes[i].p = VK_NULL_HANDLE;
@@ -994,15 +928,39 @@ static VkImageView slot_view(int32_t t, int slot)
     return slot >= 9 || slot < 3 ? none_colour.v : slot >= 6 ? none_array.v : none_index.v;
 }
 
+/* a set given these buffers and views */
+static void set_write(VkDescriptorSet s, VkBuffer uniforms, VkBuffer words, const VkImageView *v)
+{
+    VkDescriptorBufferInfo ub = { uniforms, 0, 256 }, db = { words, 0, VK_WHOLE_SIZE };
+    VkDescriptorImageInfo ii[RR_TEX_SLOTS];
+    VkWriteDescriptorSet w[2 + RR_TEX_SLOTS];
+    int k;
+    memset(w, 0, sizeof w);
+    for (k = 0; k < 2 + RR_TEX_SLOTS; k++) {
+        w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[k].dstSet = s;
+        w[k].dstBinding = (uint32_t)k;
+        w[k].descriptorCount = 1;
+    }
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    w[0].pBufferInfo = &ub;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w[1].pBufferInfo = &db;
+    for (k = 0; k < RR_TEX_SLOTS; k++) {
+        ii[k].sampler = k == 1 || k == 6 ? filtered : k == 2 || (k >= 7 && k < 10) ? bordered : sampler;
+        ii[k].imageView = v[k];
+        ii[k].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        w[2 + k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w[2 + k].pImageInfo = &ii[k];
+    }
+    vkUpdateDescriptorSets(dev, 2 + RR_TEX_SLOTS, w, 0, NULL);
+}
+
 /* the set holding these views (and the frame's buffers) */
 static VkDescriptorSet set_of_views(const VkImageView *v)
 {
-    VkDescriptorBufferInfo ub = { F->ubuf.b, 0, 256 }, db = { F->dbuf.b, 0, VK_WHOLE_SIZE };
-    VkDescriptorImageInfo ii[RR_TEX_SLOTS];
-    VkWriteDescriptorSet w[2 + RR_TEX_SLOTS];
     SetSlot *e;
     size_t i;
-    int k;
     if ((F->nsets + 1) * 2 > F->cap_sets) {
         size_t c = F->cap_sets ? F->cap_sets * 2 : 256, j;
         SetSlot *n = (SetSlot *)calloc(c, sizeof *n);
@@ -1026,25 +984,7 @@ static VkDescriptorSet set_of_views(const VkImageView *v)
     memcpy(e->v, v, sizeof e->v);
     e->s = set_alloc();
     F->nsets++;
-    memset(w, 0, sizeof w);
-    for (k = 0; k < 2 + RR_TEX_SLOTS; k++) {
-        w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w[k].dstSet = e->s;
-        w[k].dstBinding = (uint32_t)k;
-        w[k].descriptorCount = 1;
-    }
-    w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-    w[0].pBufferInfo = &ub;
-    w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    w[1].pBufferInfo = &db;
-    for (k = 0; k < RR_TEX_SLOTS; k++) {
-        ii[k].sampler = k == 1 || k == 6 ? filtered : k == 2 || (k >= 7 && k < 10) ? bordered : sampler;
-        ii[k].imageView = v[k];
-        ii[k].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        w[2 + k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w[2 + k].pImageInfo = &ii[k];
-    }
-    vkUpdateDescriptorSets(dev, 2 + RR_TEX_SLOTS, w, 0, NULL);
+    set_write(e->s, F->ubuf.b, F->dbuf.b, v);
     return e->s;
 }
 
@@ -1102,6 +1042,8 @@ static void swapchain_views_free(void)
     uint32_t i;
     for (i = 0; i < sc_n; i++) {
         vkDestroyFramebuffer(dev, sc_fb[i], NULL);
+        if (sc_scan_fb[i])
+            vkDestroyFramebuffer(dev, sc_scan_fb[i], NULL);
         vkDestroyImageView(dev, sc_view[i], NULL);
     }
     sc_n = 0;
@@ -1109,9 +1051,12 @@ static void swapchain_views_free(void)
     image_free(&win_ds);
 }
 
+static void scan_stop(void);
+static void scan_free(void);
 /* the window let go: its swapchain and surface, once the GPU is done with them */
 static void window_drop(void)
 {
+    scan_stop();
     if (!surface && !swapchain) {
         sc_window = NULL;
         return;
@@ -1196,7 +1141,7 @@ static VkSurfaceFormatKHR surface_format(int wide)
    the display is turned from its own orientation (the surface's transform),
    the images are made in the display's orientation and the picture is turned
    into them when shown */
-static int swapchain_make(int w, int h, int wide)
+static int swapchain_make(int w, int h, int wide, int scan)
 {
     VkSurfaceCapabilitiesKHR c;
     VkSwapchainCreateInfoKHR ci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
@@ -1253,6 +1198,8 @@ static int swapchain_make(int w, int h, int wide)
     if ((uint32_t)ih > c.maxImageExtent.height) ih = (int)c.maxImageExtent.height;
     vkDeviceWaitIdle(dev);
     n = c.minImageCount < 2 ? 2 : c.minImageCount;    /* the fewest the surface takes, at least two: a picture is on screen sooner */
+    n += scan != 0;
+    sc_scan = scan;
     if (c.maxImageCount && n > c.maxImageCount)
         n = c.maxImageCount;
     sf = surface_format(wide && !sc_no_wide);
@@ -1262,7 +1209,10 @@ static int swapchain_make(int w, int h, int wide)
         pipes_drop_window();
         if (rp_window)
             vkDestroyRenderPass(dev, rp_window, NULL);
+        if (rp_scan)
+            vkDestroyRenderPass(dev, rp_scan, NULL);
         rp_window = render_pass(sf.format, pass_samples, 1, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        rp_scan = render_pass(sf.format, 1, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         sc_format = sf.format;
     }
     ci.surface = surface;
@@ -1314,10 +1264,12 @@ static int swapchain_make(int w, int h, int wide)
     free(sc_img);
     free(sc_view);
     free(sc_fb);
+    free(sc_scan_fb);
     sc_img = (VkImage *)calloc(made ? made : 1, sizeof *sc_img);
     sc_view = (VkImageView *)calloc(made ? made : 1, sizeof *sc_view);
     sc_fb = (VkFramebuffer *)calloc(made ? made : 1, sizeof *sc_fb);
-    if (!sc_img || !sc_view || !sc_fb)
+    sc_scan_fb = (VkFramebuffer *)calloc(made ? made : 1, sizeof *sc_scan_fb);
+    if (!sc_img || !sc_view || !sc_fb || !sc_scan_fb)
         exit(70);
     sc_n = made;
     vkGetSwapchainImagesKHR(dev, swapchain, &sc_n, sc_img);
@@ -1341,6 +1293,8 @@ static int swapchain_make(int w, int h, int wide)
             v[1] = win_ds.v;
             v[2] = sc_view[i];
             sc_fb[i] = framebuffer(rp_window, v, 3, iw, ih);
+            if (scan)
+                sc_scan_fb[i] = framebuffer(rp_scan, &sc_view[i], 1, iw, ih);
         }
     }
     sc_ew = turns & 1 ? ih : iw;
@@ -1510,8 +1464,9 @@ int rr_open(void)
         VkImageFormatProperties fp;
         VkSampleCountFlags have;
         vkGetPhysicalDeviceProperties(phys, &pp);
-        powervr = pp.vendorID == VENDOR_IMAGINATION;
-        nvidia = pp.vendorID == VENDOR_NVIDIA;
+        shift_bits = pp.limits.viewportSubPixelBits;
+        twice_fits = pp.limits.maxViewportDimensions[0] >= 8192 && pp.limits.maxViewportDimensions[1] >= 8192;
+        sub_bits = pp.limits.subPixelPrecisionBits;
         have = pp.limits.framebufferColorSampleCounts & pp.limits.framebufferDepthSampleCounts & pp.limits.framebufferStencilSampleCounts;
         if (vkGetPhysicalDeviceImageFormatProperties(phys, COLOUR, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &fp) ==
             VK_SUCCESS)
@@ -1583,16 +1538,6 @@ int rr_open(void)
         frag_mod[k] = shader(programs[k].fs, programs[k].fs_size);
         if (!vert_mod[k] || !frag_mod[k])
             return open_failed();
-        if (powervr)
-            frag_unmasked[k] = shader_unmasked(programs[k].fs, programs[k].fs_size);
-    }
-    for (k = RR_PROGRAMS; powervr && k < PROGRAMS; k++) {
-        const Program *g = &flat_programs[k - RR_PROGRAMS];
-        vert_mod[k] = shader(g->vs, g->vs_size);
-        frag_mod[k] = shader(g->fs, g->fs_size);
-        frag_unmasked[k] = shader_unmasked(g->fs, g->fs_size);
-        if (!vert_mod[k] || !frag_mod[k])
-            return open_failed();
     }
     {
         VkCommandPoolCreateInfo ci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -1614,6 +1559,8 @@ int rr_open(void)
         }
         F = &frames[0];
         cmd = F->cmd;
+        if (!turn)
+            turn = host_mutex_new();
     }
     image_make(&none_colour, COLOUR, 1, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     image_make(&none_index, VK_FORMAT_R8_UINT, 1, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1639,8 +1586,10 @@ void rr_close(void)
     int k;
     if (!dev)
         goto instance;
+    rr_scan_close();
     vkDeviceWaitIdle(dev);
     window_drop();
+    scan_free();
     for (i = 0; i < cap_pipes; i++)
         if (pipes[i].used && pipes[i].p)
             vkDestroyPipeline(dev, pipes[i].p, NULL);
@@ -1664,6 +1613,7 @@ void rr_close(void)
         frame_gone(fr);
         free(fr->gone);
         free(fr->gone_fb);
+        free(fr->more);
         for (i = 0; i < fr->npools; i++)
             vkDestroyDescriptorPool(dev, fr->pools[i], NULL);
         free(fr->pools);
@@ -1677,19 +1627,15 @@ void rr_close(void)
             vkDestroyFence(dev, fr->fence, NULL);
     }
     buf_free(&readback);
-    for (k = 0; k < PROGRAMS; k++) {
+    for (k = 0; k < RR_PROGRAMS; k++) {
         if (vert_mod[k])
             vkDestroyShaderModule(dev, vert_mod[k], NULL);
         if (frag_mod[k])
             vkDestroyShaderModule(dev, frag_mod[k], NULL);
-        if (frag_unmasked[k])
-            vkDestroyShaderModule(dev, frag_unmasked[k], NULL);
     }
     for (k = 0; k < MAX_SHADERS; k++) {
         if (game_mods[k])
             vkDestroyShaderModule(dev, game_mods[k], NULL);
-        if (game_unmasked[k])
-            vkDestroyShaderModule(dev, game_unmasked[k], NULL);
     }
     for (i = 0; i < sc_cap; i++)
         vkDestroySemaphore(dev, sc_done[i], NULL);
@@ -1697,18 +1643,19 @@ void rr_close(void)
     free(sc_img);
     free(sc_view);
     free(sc_fb);
+    free(sc_scan_fb);
     sc_done = NULL;
     sc_img = NULL;
     sc_view = NULL;
-    sc_fb = NULL;
+    sc_fb = sc_scan_fb = NULL;
     sc_n = sc_cap = 0;
     swapchain = VK_NULL_HANDLE;
     if (cmd_pool)
         vkDestroyCommandPool(dev, cmd_pool, NULL);
     vkDestroyRenderPass(dev, rp_screen, NULL);
     for (k = 0; k < 5; k++) {
-        if (k == 0 && rp_light)
-            vkDestroyRenderPass(dev, rp_light, NULL);
+        if (k <= RR_LIGHTS_AT_ONCE && rp_light[k])
+            vkDestroyRenderPass(dev, rp_light[k], NULL);
         if (rp_side[k])
             vkDestroyRenderPass(dev, rp_side[k], NULL);
         if (rp_own[k])
@@ -1721,6 +1668,8 @@ void rr_close(void)
     }
     if (rp_window)
         vkDestroyRenderPass(dev, rp_window, NULL);
+    if (rp_scan)
+        vkDestroyRenderPass(dev, rp_scan, NULL);
     vkDestroySampler(dev, sampler, NULL);
     vkDestroySampler(dev, filtered, NULL);
     vkDestroySampler(dev, bordered, NULL);
@@ -1749,9 +1698,11 @@ instance:
     sc_ok = sc_failed = sc_lost = sc_mirror = sc_turns = 0;
     sc_w = sc_h = sc_ew = sc_eh = sc_iw = sc_ih = 0;
     windowed = 0;
-    rp_screen = rp_window = VK_NULL_HANDLE;
+    rp_screen = rp_window = rp_scan = VK_NULL_HANDLE;
+    sc_scan = 0;
+    atomic_store(&scan_bad, 0);
     memset(rp_side, 0, sizeof rp_side);
-    rp_light = VK_NULL_HANDLE;
+    memset(rp_light, 0, sizeof rp_light);
     memset(light_used, 0, sizeof light_used);
     memset(rp_own, 0, sizeof rp_own);
     pass_samples = samples_have = draw_all = 0;
@@ -1768,8 +1719,6 @@ instance:
     memset(vert_mod, 0, sizeof vert_mod);
     memset(frag_mod, 0, sizeof frag_mod);
     memset(game_mods, 0, sizeof game_mods);
-    memset(frag_unmasked, 0, sizeof frag_unmasked);
-    memset(game_unmasked, 0, sizeof game_unmasked);
     memset(screen_fb, 0, sizeof screen_fb);
     memset(screen_flat, 0, sizeof screen_flat);
     memset(screen_used, 0, sizeof screen_used);
@@ -1863,6 +1812,10 @@ static int window_sized(const rr_pass *ps) { return ps->target != RR_TARGET_TEXT
    without `window`, the others' without `others` */
 static int pass_out(const rr_pass *ps, int window, int others, int again)
 {
+    if (rr_not_now(ps, again && windowed))
+        return 1;
+    if (ps->when == RR_READ)
+        return 0;
     return ps->target == RR_TARGET_TEXTURE || ps->target == RR_TARGET_LIGHT || sized(ps) ? again : ps->target == RR_TARGET_WINDOW ? !window : !others;
 }
 
@@ -1886,6 +1839,9 @@ static int flat_pass(const rr_frame *f, const rr_pass *ps)
     return 1;
 }
 
+/* how many light targets a pass fills */
+static int lights_of(const rr_pass *ps) { return ps->layer + ps->more < RR_LIGHTS ? 1 + ps->more : 1; }
+
 static void targets_fit(const rr_frame *f, int w, int h, int others, int again)
 {
     int k, pic = 0, used[SCREENS] = { 0 }, count[SCREENS] = { 0 }, own[SCREENS] = { 0 }, depth[SCREENS] = { 0 }, tw[SCREENS] = { 0 }, th[SCREENS] = { 0 };
@@ -1905,14 +1861,26 @@ static void targets_fit(const rr_frame *f, int w, int h, int others, int again)
         } else if (ps->target == RR_TARGET_PICTURE) {
             pic = 1;
         } else if (ps->target == RR_TARGET_LIGHT && ps->layer < RR_LIGHTS && ps->width && ps->height) {
-            Image *l = &light[ps->layer];
-            if (!l->i || l->w != (int)ps->width || l->h != (int)ps->height) {
-                image_make(l, VK_FORMAT_R16G16B16A16_SFLOAT, (int)ps->width, (int)ps->height, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                           VK_IMAGE_ASPECT_COLOR_BIT);
-                l->f = framebuffer(light_pass(), &l->v, 1, l->w, l->h);
-                l->format = RR_RGBA16F;
+            Image *lead = &light[ps->layer];
+            VkImageView v[RR_LIGHTS_AT_ONCE];
+            const int n = lights_of(ps), packs = rr_light_packs(f, ps);
+            int j, made = 0;
+            for (j = 0; j < n; j++) {
+                Image *l = lead + j;
+                if (!l->i || l->w != (int)ps->width || l->h != (int)ps->height) {
+                    image_make(l, packs ? PACKED : VK_FORMAT_R16G16B16A16_SFLOAT, (int)ps->width, (int)ps->height, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                               VK_IMAGE_ASPECT_COLOR_BIT);
+                    l->format = packs ? RR_RGB10A2 : RR_RGBA16F;
+                    made = 1;
+                }
+                v[j] = l->v;
+                light_used[ps->layer + (uint32_t)j] = frame_no;
             }
-            light_used[ps->layer] = frame_no;
+            if (made) {
+                /* one of all of them, the first's */
+                framebuffer_free(lead->f);
+                lead->f = framebuffer(light_pass(packs ? 0 : n), v, (uint32_t)n, lead->w, lead->h);
+            }
         }
     }
     for (k = 0; k < RR_LIGHTS; k++)
@@ -2074,20 +2042,26 @@ static void record_texops(const rr_frame *f)
 }
 
 /* the work sent: a GPU that has been lost is said so, and the end */
-static void submit(const VkSubmitInfo *si)
+static void submit_with(const VkSubmitInfo *si, VkFence fence)
 {
-    VkResult r = vkQueueSubmit(queue, 1, si, F->fence);
+    VkResult r = vkQueueSubmit(queue, 1, si, fence);
     if (r != VK_SUCCESS)
         fail(r == VK_ERROR_DEVICE_LOST ? "vkQueueSubmit (the GPU was lost)" : "vkQueueSubmit", r);
+}
+static void submit(const VkSubmitInfo *si)
+{
+    host_mutex_lock(turn);
+    submit_with(si, F->fence);
+    host_mutex_unlock(turn);
 }
 
 /* a frame's work finished: waited for a second at a time, the GPU found lost
    (or still not done after 10 seconds) said so, and the end, never a hang */
-static void wait_frame(Frame *fr)
+static void wait_fence(VkFence fence)
 {
     int k;
     for (k = 0; k < 10; k++) {
-        VkResult r = vkWaitForFences(dev, 1, &fr->fence, VK_TRUE, 1000000000ull);
+        VkResult r = vkWaitForFences(dev, 1, &fence, VK_TRUE, 1000000000ull);
         if (r == VK_SUCCESS)
             return;
         if (r != VK_TIMEOUT)
@@ -2095,6 +2069,7 @@ static void wait_frame(Frame *fr)
     }
     fail("vkWaitForFences (no frame finished in 10 seconds: the GPU is lost)", VK_TIMEOUT);
 }
+static void wait_frame(Frame *fr) { wait_fence(fr->fence); }
 
 /* a window-sized target's size in the display's own orientation, given the picture's (ow x oh) and the quarter turns */
 static int image_w(int ow, int oh, int turns) { return turns & 1 ? oh : ow; }
@@ -2191,8 +2166,10 @@ static void patch_uniforms(const rr_frame *f, int ow, int oh, int turns, int mir
             u.f[0][0] = (float)(wsized ? ow : tw);
             u.f[0][1] = (float)(wsized ? oh : th);
             u.f[0][2] = (float)samples;
-            u.f[0][3] = (float)(1 | (wsized ? turns << 1 | mirror << 3 : 0));
+            u.f[0][3] = (float)(1 | (wsized ? turns << 1 | mirror << 3 : twice(ps, &f->cmds[i]) ? 16 : 0));
             rr_place(&u, &f->cmds[i], aspect, ow, oh, 1 | turns << 1 | mirror << 3, glow);
+            if (windowed)
+                rr_scan_still(&u, ps);
             if (again && only_window && rr_picture_shader_last(f->cmds[i].program)) {
                 /* the picture it shows round the tube was drawn turned, and is not drawn again */
                 u.i[6][3] = 1 | was_turns << 1 | was_mirror << 3;
@@ -2227,14 +2204,267 @@ static int has_picture(const rr_frame *f)
     return 0;
 }
 
-/* the program that draws a draw of an instance a tile (or a block) as rectangles, and how many of them; -1 for any other draw */
-static int flat_of(const rr_cmd *c, uint32_t *rectangles)
+/* ---- the pass that every refresh has (rr_scan.h) ----
+   A GPU may have one queue for drawing, and what is in it is done in the order it was sent. So a frame is sent a pass at a time while the
+   beam is there, with no more than two waiting: a refresh is then behind little of it, however long the frame takes (a Radeon RX
+   6950 XT with twice as much to draw as it has time for: done within 7 ms of being sent, always; behind a whole frame, 40). The
+   swapchain is the beam's thread's until it ends; it has an image more, so that a refresh waits behind the one on screen, and one that comes
+   late is still in time. */
+#define SCANS 3
+#define PIECES 2                        /* a frame's passes sent and not finished, at the most */
+static struct {
+    VkCommandBuffer cmd;
+    VkFence fence;                      /* reset and sent with the queue's turn, as the render thread asks of it (scan_room) */
+    VkFence acquire;                    /* the image is free: waited for here, as work that waits for it in the queue holds up all that is behind */
+    VkDescriptorSet set[RR_SCAN_CMDS];
+    uint64_t no;                        /* the refresh (rr_scan_shown) it was last for */
+} scans[SCANS];
+static VkCommandPool scan_cmds;
+static VkDescriptorPool scan_sets;
+static Buf scan_ubuf;
+static struct { VkImageView view[1 + RR_SCAN_CMDS]; VkPipeline pipe; } scan_kept[RR_KEEPS];       /* what a picture's pass reads (round it, and its halves): none is let go of while the beam is there, as every frame has one of the sets */
+static atomic_int scan_covered;         /* no display paces it */
+static int in_pieces;                   /* this frame is sent so */
+static VkFence piece[PIECES];
+static unsigned piece_at;
+
+static int scan_finished(uint64_t mark) { (void)mark; return 1; }       /* a frame is given once it is */
+
+static int scan_open(void)
 {
-    int flat = c->program == P_TILES || c->program == P_TILES_SOLID ? TILES_FLAT : c->program == P_BLOCKS ? BLOCKS_FLAT : c->program == P_PLANE ? PLANE_FLAT : -1;
-    if (!powervr || c->shader || !c->instances || flat < 0)
-        return -1;
-    *rectangles = flat == BLOCKS_FLAT ? 2 : 1;          /* blocks_flat.vert: one a priority */
-    return flat;
+    VkCommandPoolCreateInfo ci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }, unset = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, SCANS * RR_SCAN_CMDS }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SCANS * RR_SCAN_CMDS },
+                                   { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SCANS * RR_SCAN_CMDS * RR_TEX_SLOTS } };
+    VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    int k, d;
+    if (scan_ubuf.b)
+        return 1;
+    ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    ci.queueFamilyIndex = family;
+    dp.maxSets = SCANS * RR_SCAN_CMDS;
+    dp.poolSizeCount = 3;
+    dp.pPoolSizes = ps;
+    if ((!scan_cmds && vkCreateCommandPool(dev, &ci, NULL, &scan_cmds) != VK_SUCCESS) || (!scan_sets && vkCreateDescriptorPool(dev, &dp, NULL, &scan_sets) != VK_SUCCESS))
+        return 0;
+    ai.commandPool = scan_cmds;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    for (k = 0; k < PIECES; k++)
+        if (!piece[k] && vkCreateFence(dev, &fi, NULL, &piece[k]) != VK_SUCCESS)
+            return 0;
+    for (k = 0; k < SCANS; k++) {
+        if ((!scans[k].cmd && vkAllocateCommandBuffers(dev, &ai, &scans[k].cmd) != VK_SUCCESS) || (!scans[k].fence && vkCreateFence(dev, &fi, NULL, &scans[k].fence) != VK_SUCCESS) ||
+            (!scans[k].acquire && vkCreateFence(dev, &unset, NULL, &scans[k].acquire) != VK_SUCCESS))
+            return 0;
+        for (d = 0; d < RR_SCAN_CMDS; d++) {
+            VkDescriptorSetAllocateInfo si = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+            si.descriptorPool = scan_sets;
+            si.descriptorSetCount = 1;
+            si.pSetLayouts = &set_layout;
+            if (!scans[k].set[d] && vkAllocateDescriptorSets(dev, &si, &scans[k].set[d]) != VK_SUCCESS)
+                return 0;
+        }
+    }
+    buf_make(&scan_ubuf, SCANS * RR_SCAN_CMDS * 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    return 1;
+}
+
+static void scan_free(void)
+{
+    int k;
+    for (k = 0; k < SCANS; k++) {
+        if (scans[k].fence)
+            vkDestroyFence(dev, scans[k].fence, NULL);
+        if (scans[k].acquire)
+            vkDestroyFence(dev, scans[k].acquire, NULL);
+    }
+    for (k = 0; k < PIECES; k++)
+        if (piece[k])
+            vkDestroyFence(dev, piece[k], NULL);
+    if (scan_cmds)
+        vkDestroyCommandPool(dev, scan_cmds, NULL);
+    if (scan_sets)
+        vkDestroyDescriptorPool(dev, scan_sets, NULL);
+    buf_free(&scan_ubuf);
+    memset(scans, 0, sizeof scans);
+    memset(piece, 0, sizeof piece);
+    memset(scan_kept, 0, sizeof scan_kept);
+    scan_cmds = VK_NULL_HANDLE;
+    scan_sets = VK_NULL_HANDLE;
+    piece_at = 0;
+}
+
+/* one refresh drawn and handed on: 0 if there is nowhere to show it */
+static int scan_refresh(rr_scan_picture *now, rr_scan_picture *was, float from, float till)
+{
+    static unsigned slot;
+    const int k = (int)(now - rr_scan.keep), before = (int)(was - rr_scan.keep), code = 1 | sc_turns << 1 | sc_mirror << 3;
+    const unsigned at = slot % SCANS;
+    const VkCommandBuffer c = scans[at].cmd;
+    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    VkViewport vp = { 0, 0, (float)sc_iw, (float)sc_ih, 0, 1 };
+    VkClearValue clear;
+    uint32_t image = 0;
+    VkResult r;
+    int d, i;
+    if (atomic_load(&scan_bad))
+        return 0;
+    wait_fence(scans[at].fence);
+    r = vkAcquireNextImageKHR(dev, swapchain, 1000000000ull, VK_NULL_HANDLE, scans[at].acquire, &image);
+    if (r == VK_ERROR_DEVICE_LOST)
+        fail("vkAcquireNextImageKHR (the GPU was lost)", r);
+    if (r == VK_TIMEOUT || r == VK_NOT_READY)
+        return 0;
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        atomic_store(&scan_bad, r == VK_ERROR_SURFACE_LOST_KHR ? 2 : 1);
+        return 0;
+    }
+    slot++;
+    wait_fence(scans[at].acquire);
+    vkResetFences(dev, 1, &scans[at].acquire);
+    vkResetCommandBuffer(c, 0);
+    vkBeginCommandBuffer(c, &begin);
+    memcpy(clear.color.float32, now->clear, sizeof now->clear);
+    bi.renderPass = rp_scan;
+    bi.framebuffer = sc_scan_fb[image];
+    bi.renderArea.extent.width = (uint32_t)sc_iw;
+    bi.renderArea.extent.height = (uint32_t)sc_ih;
+    bi.clearValueCount = 1;
+    bi.pClearValues = &clear;
+    vkCmdBeginRenderPass(c, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, scan_kept[k].pipe);
+    vkCmdSetViewport(c, 0, 1, &vp);
+    vkCmdSetScissor(c, 0, 1, &bi.renderArea);
+    vkCmdSetStencilReference(c, VK_STENCIL_FRONT_AND_BACK, 0);
+    vkCmdSetStencilCompareMask(c, VK_STENCIL_FRONT_AND_BACK, 0);
+    vkCmdSetStencilWriteMask(c, VK_STENCIL_FRONT_AND_BACK, 0);
+    for (d = 0; d < now->count; d++) {
+        const uint32_t off = (at * RR_SCAN_CMDS + (uint32_t)d) * 256;
+        const rr_uniform u = rr_scan_uniform(now, d, sc_ew, sc_eh, code, from, till);
+        VkImageView v[RR_TEX_SLOTS];
+        for (i = 0; i < RR_TEX_SLOTS; i++)
+            v[i] = i >= 9 || i < 3 ? none_colour.v : i >= 6 ? none_array.v : none_index.v;
+        v[0] = scan_kept[k].view[0];
+        v[9] = scan_kept[before].view[1 + d];
+        v[10] = scan_kept[k].view[1 + d];
+        memcpy((char *)scan_ubuf.at + off, &u, sizeof u);
+        set_write(scans[at].set[d], scan_ubuf.b, scan_ubuf.b, v);        /* it reads none of the frame's words */
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &scans[at].set[d], 1, &off);
+        vkCmdDraw(c, now->cmds[d].vertices, 1, 0, 0);
+    }
+    vkCmdEndRenderPass(c);
+    vkEndCommandBuffer(c);
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &c;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &sc_done[image];
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &sc_done[image];
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &swapchain;
+    pi.pImageIndices = &image;
+    host_mutex_lock(turn);
+    vkResetFences(dev, 1, &scans[at].fence);
+    scans[at].no = rr_scan_shown(now, was);
+    submit_with(&si, scans[at].fence);
+    r = vkQueuePresentKHR(queue, &pi);
+    host_mutex_unlock(turn);
+    if (r == VK_ERROR_DEVICE_LOST)
+        fail("vkQueuePresentKHR (the GPU was lost)", r);
+    if (r != VK_SUCCESS)
+        atomic_store(&scan_bad, r == VK_ERROR_SURFACE_LOST_KHR ? 2 : 1);
+    return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+}
+
+static void scan_thread(void *arg)
+{
+    (void)arg;
+    host_thread_interactive();
+    for (;;) {
+        rr_scan_picture *now = NULL, *was = NULL;
+        float from, till;
+        const int is = rr_scan_next(scan_finished, &now, &was, &from, &till), shown = is > 0 && scan_refresh(now, was, from, till);
+        if (!is)
+            return;
+        atomic_store(&scan_covered, !shown);
+        if (!shown)
+            host_sleep_ms(rr_scan_rest_ms());   /* no display paces it */
+    }
+}
+
+/* the swapchain is the render thread's again */
+static void scan_stop(void)
+{
+    if (!rr_scan_on())
+        return;
+    rr_scan_stop();
+    vkQueueWaitIdle(queue);
+}
+
+/* the targets of a pass free to be drawn into: neither shown, nor read by a refresh the GPU is still at */
+static void scan_room(int keep)
+{
+    const uint64_t last = rr_scan_room(keep), until = host_ticks_ns() + 10000000000ull;
+    for (;;) {
+        int k, done = 1;
+        host_mutex_lock(turn);
+        for (k = 0; last && k < SCANS; k++)
+            if (scans[k].no == last && vkGetFenceStatus(dev, scans[k].fence) == VK_NOT_READY)
+                done = 0;
+        host_mutex_unlock(turn);
+        if (done)
+            return;
+        if (host_ticks_ns() > until)
+            fail("vkGetFenceStatus (no refresh finished in 10 seconds: the GPU is lost)", VK_TIMEOUT);
+        host_sleep_ms(1);
+    }
+}
+
+/* a picture's pass for the beam's thread, its drawing finished */
+static void scan_give(const rr_frame *f, const rr_pass *ps, float aspect, rr_glow glow)
+{
+    const rr_cmd *c = &f->cmds[ps->first];
+    size_t i;
+    scan_kept[ps->keep].view[0] = slot_view(c->tex[0], 0);
+    for (i = 0; i < ps->count; i++)
+        scan_kept[ps->keep].view[1 + i] = slot_view(c[i].tex[10], 10);
+    if ((scan_kept[ps->keep].pipe = pipe_of(c->program, 0, c->blend, 0, 0, KIND_SCAN, 1, 0)))
+        rr_scan_give(f, ps, aspect, glow, 0, scan_thread);
+}
+
+/* what is recorded so far sent, once there is room, and the next piece begun */
+static void scan_piece(void)
+{
+    const VkFence fence = piece[piece_at++ % PIECES];
+    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    vkEndCommandBuffer(cmd);
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    wait_fence(fence);
+    vkResetFences(dev, 1, &fence);
+    host_mutex_lock(turn);
+    submit_with(&si, fence);
+    host_mutex_unlock(turn);
+    if (F->nmore == F->cap_more) {
+        VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        VkResult e;
+        F->more = (VkCommandBuffer *)grow_to(F->more, &F->cap_more, F->nmore + 1, sizeof *F->more);
+        ai.commandPool = cmd_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = (uint32_t)(F->cap_more - F->nmore);
+        if ((e = vkAllocateCommandBuffers(dev, &ai, F->more + F->nmore)) != VK_SUCCESS)
+            fail("vkAllocateCommandBuffers", e);
+    }
+    cmd = F->more[F->nmore++];
+    vkResetCommandBuffer(cmd, 0);
+    vkBeginCommandBuffer(cmd, &begin);
 }
 
 /* the frame's passes recorded: the textures' (not when `again`, a frame being
@@ -2249,7 +2479,7 @@ static void record_passes(const rr_frame *f, int ow, int oh, int turns, int mirr
     for (p = 0; p < f->npasses; p++) {
         const rr_pass *ps = &f->passes[p];
         VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-        VkClearValue clr[2];
+        VkClearValue clr[RR_LIGHTS_AT_ONCE];
         Image *to;
         int kind, tw, th, vx, vy, vw, vh, wsized = window_sized(ps);
         uint32_t layer = 0;
@@ -2260,6 +2490,8 @@ static void record_passes(const rr_frame *f, int ow, int oh, int turns, int mirr
                 fprintf(stderr, "rr: vulkan: a pass into no target (%u, texture %u, layer %u) left out\n", ps->target, ps->texture, ps->layer);
             continue;
         }
+        if (in_pieces)
+            scan_piece();
         if (kind == KIND_SCREEN && ps->target == RR_TARGET_SIDE && ps->depth_own)
             kind = KIND_OWN;
         else if (kind == KIND_SCREEN && flat_pass(f, ps))
@@ -2289,9 +2521,13 @@ static void record_passes(const rr_frame *f, int ow, int oh, int turns, int mirr
             /* kept, unless just made: then cleared */
             keep = ps->load && !to->fresh[layer];
             to->fresh[layer] = 0;
-            bi.renderPass = kind == KIND_INDEX ? rp_index[keep] : kind == KIND_INDEX32 ? rp_index32[keep] : kind == KIND_LIGHT ? light_pass() : rp_colour[keep];
+            bi.renderPass = kind == KIND_INDEX ? rp_index[keep] : kind == KIND_INDEX32 ? rp_index32[keep] : kind == KIND_LIGHT ? light_pass(rr_light_packs(f, ps) ? 0 : lights_of(ps)) : rp_colour[keep];
             bi.framebuffer = to->array ? to->lf[layer] : to->f;
             bi.clearValueCount = 1;
+            for (k = 1; kind == KIND_LIGHT && k < lights_of(ps); k++) {
+                to[k].fresh[0] = 0;
+                clr[bi.clearValueCount++] = clr[0];
+            }
             if (integer_kind(kind)) {
                 clr[0].color.uint32[0] = (uint32_t)ps->clear[0];
                 clr[0].color.uint32[1] = clr[0].color.uint32[2] = clr[0].color.uint32[3] = 0;
@@ -2312,9 +2548,7 @@ static void record_passes(const rr_frame *f, int ow, int oh, int turns, int mirr
             int ccw = (c->front_ccw != 0) ^ (wsized && mirror != 0);
             int rast = (c->cull ? 1 + (c->cull == RR_CULL_FRONT ? 2 : 0) + (ccw ? 1 : 0) : 0) | (c->bias != 0.0f || c->slope != 0.0f ? 8 : 0) |
                        (ps->depth_greater ? 16 : 0);
-            uint32_t instances = c->instances;
-            int flat = flat_of(c, &instances);
-            VkPipeline pl = pipe_of(flat >= 0 ? flat : c->program, c->shader < MAX_SHADERS ? c->shader : 0, c->blend, screen ? c->depth : 0, screen ? c->stencil : 0, kind,
+            VkPipeline pl = pipe_of(c->program, c->shader < MAX_SHADERS ? c->shader : 0, c->blend, screen ? c->depth : 0, screen ? c->stencil : 0, kind,
                                     screen ? pass_n(ps) : 1, screen ? rast : 0);
             VkViewport vp;
             VkRect2D sc;
@@ -2324,13 +2558,17 @@ static void record_passes(const rr_frame *f, int ow, int oh, int turns, int mirr
             if (!pl || !c->vertices || !c->instances)
                 continue;
             /* in the picture's orientation (a window-sized target's), then turned to the display's */
-            int px = view ? vx : 0, py = view ? vy : 0, pw = view ? vw : wsized ? ow : tw, ph = view ? vh : wsized ? oh : th;
+            int px = view ? vx : 0, py = view ? vy : 0, pw = view ? vw : wsized ? ow : tw, ph = view ? vh : wsized ? oh : ps->tall ? (int)ps->tall : th;
             if (wsized)
                 turn_rect(&px, &py, &pw, &ph, ow, oh, turns, mirror);
-            vp.x = (float)px;
-            vp.y = (float)py + (view ? 0.0f : ps->down);
+            vp.x = (float)px + (view ? 0.0f : c->aside);
+            vp.y = (float)py + (view ? 0.0f : c->down);
             vp.width = (float)pw;
             vp.height = (float)ph;
+            if (!wsized && twice(ps, c)) {
+                vp.width *= 2;
+                vp.height *= 2;
+            }
             vp.minDepth = 0;
             vp.maxDepth = c->depth_max > 0.0f ? c->depth_max : 1.0f;
             sc.offset.x = sc.offset.y = 0;
@@ -2352,6 +2590,15 @@ static void record_passes(const rr_frame *f, int ow, int oh, int turns, int mirr
                 sc.extent.width = (uint32_t)x1;
                 sc.extent.height = (uint32_t)y1;
             }
+            if (c->only[2]) {
+                int x0 = sc.offset.x, y0 = sc.offset.y, x1 = x0 + (int)sc.extent.width, y1 = y0 + (int)sc.extent.height;
+                if (!rr_only(c, &x0, &y0, &x1, &y1))
+                    continue;
+                sc.offset.x = x0;
+                sc.offset.y = y0;
+                sc.extent.width = (uint32_t)(x1 - x0);
+                sc.extent.height = (uint32_t)(y1 - y0);
+            }
             set = set_of(c->tex);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 1, &off);
@@ -2363,7 +2610,7 @@ static void record_passes(const rr_frame *f, int ow, int oh, int turns, int mirr
             if (screen && rast & 8)
                 /* positive is nearer: added where nearer is greater, taken where less */
                 vkCmdSetDepthBias(cmd, rast & 16 ? c->bias : -c->bias, 0.0f, rast & 16 ? c->slope : -c->slope);
-            vkCmdDraw(cmd, c->vertices, instances, 0, 0);
+            vkCmdDraw(cmd, c->vertices, c->instances, 0, 0);
         }
         vkCmdEndRenderPass(cmd);
         if (to && ps->mips && to->levels > 1 && to->mv) {
@@ -2433,7 +2680,9 @@ int rr_draw(rr_frame *f)
 {
     int ow = f->width, oh = f->height, paced = 0, show = 0, others, k, turns = 0, mirror = 0, iw, ih, sink, window;
     float aspect = f->aspect;
-    rr_glow glow = rr_glow_of(f, windowed, 1);
+    const int shown = windowed && !f->try_w;        /* for the window; else with none, or only tried */
+    rr_glow glow = rr_glow_of(f, shown, 1);
+    const rr_pass *beam = shown ? rr_scan_pass(f) : NULL;
     uint32_t image = 0;
     size_t i;
     VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -2443,6 +2692,7 @@ int rr_draw(rr_frame *f)
     /* the next slot, free once the frame that had it (two before) has finished: what it let go destroyed then */
     F = &frames[(F - frames + 1) % FRAMES];
     cmd = F->cmd;
+    F->nmore = 0;
     wait_frame(F);
     frame_gone(F);
     frame_no++;
@@ -2455,9 +2705,6 @@ int rr_draw(rr_frame *f)
                 if (game_mods[id])
                     vkDestroyShaderModule(dev, game_mods[id], NULL);
                 game_mods[id] = m;
-                if (game_unmasked[id])
-                    vkDestroyShaderModule(dev, game_unmasked[id], NULL);
-                game_unmasked[id] = powervr ? shader_unmasked(f->shaders[i].code, f->shaders[i].size) : VK_NULL_HANDLE;
             } else {
                 fprintf(stderr, "rr: vulkan: shader %u could not be made\n", id);
             }
@@ -2469,11 +2716,20 @@ int rr_draw(rr_frame *f)
     }
     f->nshaders = 0;
 
-    if (windowed) {
+    if (shown) {
         /* the window this frame, held until the frame is shown: when it went or is another
            (Android's, after the app was away), its surface let go, and one made on a new one */
         int ww = 0, wh = 0;
         void *wnd = host_window_take(&ww, &wh);     /* and that window's size */
+        const int bad = atomic_exchange(&scan_bad, 0);
+        if (beam && !scan_open())
+            beam = NULL;
+        if (!beam || bad)
+            scan_stop();
+        if (bad == 2)
+            window_drop();              /* made again from the window */
+        else if (bad)
+            sc_ok = 0;
         if (wnd != sc_window || (sc_lost && wnd)) {
             window_drop();
             if (wnd)
@@ -2484,11 +2740,16 @@ int rr_draw(rr_frame *f)
                shown: a size the surface has none for (minimised) is only asked, a failure not tried
                again until the size changes */
             if (ww >= 1 && wh >= 1 && ((!sc_ok && !sc_failed) || ww != sc_w || wh != sc_h ||
-                                         (sc_ok && (glow.wide && have_spaces && !sc_no_wide) != sc_wide))) {
+                                         (sc_ok && ((glow.wide && have_spaces && !sc_no_wide) != sc_wide || (beam != NULL) != sc_scan)))) {
+                scan_stop();
                 sc_w = ww;
                 sc_h = wh;
                 sc_failed = 0;
-                sc_ok = swapchain_make(ww, wh, glow.wide && have_spaces);
+                sc_ok = swapchain_make(ww, wh, glow.wide && have_spaces, beam != NULL);
+#if defined(__ANDROID__)
+                if (sc_ok)
+                    host_turn_ask(sc_window);
+#endif
                 if (sc_lost)
                     window_drop();      /* made again from the window next frame */
                 /* a display just turned: the window already has its new size while the surface may still
@@ -2516,30 +2777,32 @@ int rr_draw(rr_frame *f)
             oh = last_w ? last_h : f->height;
         }
     } else {
-        const char *e = getenv("RR_SIZE");
-        if (e)
-            sscanf(e, "%dx%d", &ow, &oh);
-        else
-            aspect = 0;
+        rr_unshown(f, &ow, &oh, &aspect);
     }
     if (ow < 1 || oh < 1)
         ow = oh = 1;
 
-    if (windowed && !(show && sc_wide)) {
-        const rr_glow none = { 0, 0, 1.0f, 1.0f, 0, 0 };
-        int scans = show && glow.scans;
+    if (shown && !(show && sc_wide)) {
+        const rr_glow none = { 0, 0, 1.0f, 1.0f, 0 };
         glow = none;
-        glow.scans = scans;
+    }
+    if (beam && show) {
+        scan_room(beam->keep);
+        show = 0;                       /* the window is its thread's */
+    } else {
+        beam = NULL;
+        scan_stop();
     }
 
     /* everything this frame makes, made before anything reads a size or a view */
     iw = image_w(ow, oh, turns);            /* the window-sized targets' own size: the display's orientation */
     ih = image_h(ow, oh, turns);
     show = show && has_window(f);           /* a frame with no window pass shows nothing */
-    /* with no window at all and RR_DRAW, the window's pass runs into an image kept for it, never read or shown */
-    sink = draw_all && !windowed && has_window(f);
+    /* with no window at all and RR_DRAW, or in a frame that is tried, the window's pass runs into an image kept for it, never read or
+       shown */
+    sink = ((draw_all && !windowed) || f->try_w) && has_window(f);
     window = show || sink;
-    others = window || has_picture(f);      /* an interlaced picture builds up: its passes but the window's always run */
+    others = window || beam || has_picture(f);      /* an interlaced picture builds up: its passes but the window's always run */
     rr_lights_fit(f, aspect, ow, oh);
     targets_fit(f, iw, ih, others, 0);
     if (sink)
@@ -2566,6 +2829,10 @@ int rr_draw(rr_frame *f)
         memcpy((char *)F->ubuf.at + f->nuniforms * 256, &u, sizeof u);
     }
 
+#if defined(__ANDROID__)
+    if (show)
+        host_turn_wait();
+#endif
     if (show) {
         VkResult r = vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, F->acquire, VK_NULL_HANDLE, &image);
         /* an index is always one of the images made (as many as there are) */
@@ -2605,6 +2872,7 @@ int rr_draw(rr_frame *f)
             own[k]->unready = 0;
     }
     record_texops(f);
+    in_pieces = beam != NULL;
     record_passes(f, ow, oh, turns, mirror, aspect, window, others, 0, show ? sc_fb[image] : sink ? draw_fb : VK_NULL_HANDLE,
                   show ? rp_window : rp_screen, show ? KIND_WINDOW : KIND_SCREEN);
     vkEndCommandBuffer(cmd);
@@ -2617,7 +2885,19 @@ int rr_draw(rr_frame *f)
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &sc_done[image];
     }
-    submit(&si);
+    if (f->try_w) {
+        const uint64_t from = host_ticks_ns();      /* the frame before it was waited for as well */
+        submit(&si);
+        wait_frame(F);
+        f->try_ms = (double)(host_ticks_ns() - from) / 1e6;
+    } else {
+        submit(&si);
+    }
+    if (beam) {
+        in_pieces = 0;
+        wait_frame(F);                  /* its last two: the beam's now */
+        scan_give(f, beam, aspect, glow);
+    }
     if (show) {
         VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
         VkResult r;
@@ -2634,7 +2914,7 @@ int rr_draw(rr_frame *f)
         else if (r != VK_SUCCESS)
             sc_ok = 0;
     }
-    if (windowed)
+    if (shown)
         host_window_give(sc_window);    /* kept: a surface on it, or its having been tried */
     ever = 1;
     last_w = ow;
@@ -2643,6 +2923,8 @@ int rr_draw(rr_frame *f)
     last_turns = turns;
     last_mirror = mirror;
     last_frame = f;
+    if (beam)
+        paced = rr_scan_on() ? rr_scan_wait(beam->refreshes) * !atomic_load(&scan_covered) : 0;
     return paced;
 }
 
@@ -2661,7 +2943,7 @@ int rr_read(uint32_t *argb, int *w, int *h)
         VkFramebuffer fb;
         VkImageView v[3];
         int pic = has_picture(last_frame), k;
-        rr_glow plain = { 0, 0, 1.0f, 1.0f, 0, 0 };       /* read, the picture is what a plain window has */
+        rr_glow plain = { 0, 0, 1.0f, 1.0f, 0 };       /* read, the picture is what a plain window has */
         if (!windowed)
             plain = rr_glow_of(last_frame, 0, 1);
         /* every frame in flight finished (and what they let go destroyed): the last frame's slot (F) is this read's */

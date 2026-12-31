@@ -45,11 +45,20 @@ void eng_picture_undo(void);    /* what the steps ahead did to the picture's obj
 /* the picture shaders (picture_shader.c) */
 void eng_shader_start(unsigned hz);
 void eng_shader_at(uint64_t update, float between);    /* when the picture about to be composed is */
-void eng_display_paced(uint64_t ns, int paced); /* the render thread: a picture was handed on at ns, paced by a display or not */
 
 /* saves (files.c) */
 void eng_files_start(void);
 void eng_files_stop(void);
+
+/* settings.txt, for whoever sets something by hand (settings.c) */
+typedef enum { ENG_BEAM_AUTO, ENG_BEAM_ON, ENG_BEAM_OFF } eng_beam_asked;
+eng_beam_asked eng_settings_beam(void);
+
+/* Cathode's beam (cathode.c), said once as the game starts; until then there is none. ENG_BEAM_AUTO: wherever the display is at
+   120 Hz or more, this computer having been tried. ENG_BEAM_ON: wherever a picture has two refreshes. */
+void eng_beam_is(eng_beam_asked how);
+/* on the game thread, before its first picture: pictures composed meanwhile are Cathode's costliest, each worked out in full */
+void eng_shader_try(int on);
 
 /* the network (net.c) */
 void eng_net_start(const char *lag);    /* --net-lag's, or NULL */

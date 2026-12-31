@@ -482,7 +482,7 @@ static void sizes_read(int *pw, int *ph, float *tw, float *th)
     s_view.backgroundColor = [UIColor blackColor];
     s_layer = (CAMetalLayer *)s_view.layer;
     s_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    s_layer.framebufferOnly = NO;     /* the renderer's window pass resolves into the drawable's texture */
+    s_layer.framebufferOnly = YES;    /* drawn into and shown, never read: so the GPU can keep it compressed, and the display read less */
     s_layer.magnificationFilter = kCAFilterNearest;
     s_layer.opaque = YES;
     s_controls = [[PortTouch alloc] initWithFrame:CGRectZero];
@@ -562,7 +562,7 @@ static void sizes_read(int *pw, int *ph, float *tw, float *th)
 static _Atomic int s_active;
 static pthread_mutex_t s_pm = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_pc = PTHREAD_COND_INITIALIZER;
-static int s_parked, s_started, s_taken;    /* s_taken: the renderer is drawing a frame with the layer */
+static int s_parked, s_started, s_taken;    /* s_taken: how many of the renderer's threads are drawing with the layer */
 
 static void focus_event(int down)
 {
@@ -581,15 +581,12 @@ static void *game_thread(void *p)
     exit(nshvc_game_main(1, argv));
 }
 
-/* ---- the refresh rate: up to 120 Hz on a ProMotion display ---------------------------- */
-/* Core Animation picks a ProMotion display's refresh rate from the rates the app's display
-   links and animations ask for; asked for none, it shows the app at 60 Hz at most (Apple,
-   "Optimizing iPhone and iPad apps to support ProMotion displays"). The pictures are drawn
-   and paced on the render thread, by the layer's drawables (render/metal); this display link
-   draws nothing, it asks for Apple's range for a full-motion game, 80 to 120 Hz,
-   preferring 120, and looks now and then at how bright the display can go. An iPhone also needs CADisableMinimumFrameDurationOnPhone in Info.plist
-   (nshvc_game writes it). Asked only while the app is active; the system still lowers the
-   rate in Low Power Mode or when the device is hot. (main thread) */
+/* ---- the refresh rate: 60, on every display ------------------------------------------- */
+/* Core Animation picks a ProMotion display's refresh rate from the rates the app's display links and animations ask for
+   (Apple, "Optimizing iPhone and iPad apps to support ProMotion displays"). The pictures are drawn and paced on the render
+   thread, by the layer's drawables (render/metal); this display link draws nothing. It asks for 60 and nothing else
+   (host_phone), and looks now and then at how bright the display can go. Asked only while the app is active. (main thread) */
+#define SHOWN_HZ 60.0
 @interface PortRate : NSObject
 - (void)tick:(CADisplayLink *)link;
 @end
@@ -612,7 +609,7 @@ static void rate_ask(int on)
     if (!s_rate && on) {
         s_rate = [CADisplayLink displayLinkWithTarget:[PortRate new] selector:@selector(tick:)];
         if (@available(iOS 15.0, *))
-            s_rate.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+            s_rate.preferredFrameRateRange = CAFrameRateRangeMake(SHOWN_HZ, SHOWN_HZ, SHOWN_HZ);
         [s_rate addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
     if (s_rate)
@@ -755,7 +752,7 @@ void *host_window_take(int *w, int *h)
     while (!atomic_load(&s_active))
         pthread_cond_wait(&s_pc, &s_pm);
     l = (__bridge void *)s_layer;
-    s_taken = 1;
+    s_taken++;
     pthread_mutex_unlock(&s_pm);
     host_metal_layer_fit(&a, &b);
     if (w)
@@ -770,14 +767,17 @@ void host_window_give(void *kept)
 {
     (void)kept;                         /* the layer is the view's for good: nothing to let go of it */
     pthread_mutex_lock(&s_pm);
-    s_taken = 0;
+    s_taken--;
     pthread_cond_broadcast(&s_pc);
     pthread_mutex_unlock(&s_pm);
 }
 void host_window_pixels(int *w, int *h) { host_metal_layer_fit(w, h); }
 void host_window_sizes(int *pw, int *ph, float *tw, float *th) { sizes_read(pw, ph, tw, th); }
 float host_display_scale(void) { return atomic_load_explicit(&s_scale, memory_order_relaxed); }
-double host_display_hz(void) { return 0; }
+double host_display_hz(void) { return SHOWN_HZ; }
+double host_display_rate(void) { return SHOWN_HZ; }
+void host_display_pixels(int *w, int *h) { *w = *h = 0; }
+int host_phone(void) { return 1; }
 
 /* the display's light, looked at on the main thread (PortRate, a few times a second), read on any */
 static os_unfair_lock s_light_lock = OS_UNFAIR_LOCK_INIT;
