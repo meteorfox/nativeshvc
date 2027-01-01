@@ -660,6 +660,7 @@ void nshvc_text_input(int on);
 #define NSHVC_LIGHTS_MAX      64
 #define NSHVC_SHADOWS_MAX     64
 #define NSHVC_UNLIT_RECTS_MAX 4
+#define NSHVC_BLOCKERS_MAX    24
 
 enum {
     NSHVC_LIGHT_BG1      = 1u << 0,
@@ -710,7 +711,17 @@ typedef struct nshvc_point_light {
     float dir_angle;            /* SPOT/AREA emit direction in degrees (0=+X, 90=+Y down, 180=-X, 270=-Y) */
     float cone_deg;             /* SPOT/AREA half-angle spread in degrees (0 defaults to 45 SPOT / 70 AREA) */
     float width;                /* AREA aperture width in picture dots (perpendicular to dir_angle) */
+    float shaft_strength;       /* 0..1 volumetric god-ray light shaft strength for SPOT/AREA lights */
+    float shaft_contrast;       /* 0..1 darker shadow-streak depth inside the shaft (<= 0 defaults to 0.72) */
+    float shaft_streaks;        /* 2..10 fluted ray/streak count across the beam (<= 0 defaults to 4.0) */
 } nshvc_point_light;
+
+typedef struct nshvc_light_blocker {
+    float x0, y0;               /* occluder wall segment start in picture dots */
+    float x1, y1;               /* occluder wall segment end in picture dots */
+    float opacity;              /* 0..1 shadow strength (<= 0 defaults to 1.0) */
+    float softness;             /* penumbra softness in picture dots (<= 0 defaults to 6.0) */
+} nshvc_light_blocker;
 
 typedef struct nshvc_shadow_caster {
     float x, y;                 /* feet / base position in picture dots */
@@ -746,7 +757,10 @@ typedef struct nshvc_lighting {
     uint32_t                   shadow_count;
     const nshvc_rect          *unlit_rects; /* picture-dot rectangles skipped by lighting & shadows (UI boxes) */
     uint32_t                   unlit_rect_count;
+    const nshvc_light_blocker *blockers;    /* 2D wall segments that occlude local lights & volumetric shafts */
+    uint32_t                   blocker_count;
     float cloud_shadow;         /* 0..1 drifting soft cloud shadow strength on shadow/sprite layers */
+    float canopy_dapple;        /* 0..1 world-space swaying sunlit forest canopy dapple (komorebi) */
     float cloud_offset_x;       /* world-space cloud shadow scroll X in picture dots */
     float cloud_offset_y;       /* world-space cloud shadow scroll Y in picture dots */
     float water_shimmer;        /* 0..1 subtle sunlit specular shimmer on ocean/water terrain */

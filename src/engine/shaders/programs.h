@@ -27,6 +27,7 @@
 #define P_IMAGE_CELLS 38 /* the same of one with a texel for each stretch of a dot (after the picture shaders' programs) */
 #define P_LIGHT2D 39    /* 2D scene lighting, cast shadows, and rim light over the composed scene */
 #define P_PARTICLES2D 40 /* 2D blended atmospheric particles and battle sparks over the composed scene */
+#define P_LIGHT2D_GUIDES 41 /* optional F10 dev-editor lighting, shadow, and blocker guide overlay */
 
 /* the stencil's bits in a screen's target */
 #define SB_SPRITE 1     /* a sprite's pixel is here: those after it are hidden */

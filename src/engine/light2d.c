@@ -35,7 +35,7 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
     const nshvc_lighting *L = &p->lighting;
     rr_uniform *u;
     rr_cmd *d;
-    uint32_t light_off = 0, shadow_off = 0, rect_off = 0, k;
+    uint32_t light_off = 0, shadow_off = 0, rect_off = 0, blocker_off = 0, k;
     int has_rift_lens = 0;
 
     if (L->light_count) {
@@ -44,8 +44,17 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
             const nshvc_point_light *pt = &L->lights[k];
             uint32_t b = light_off + k * 16;
             uint32_t shape = (pt->shape <= NSHVC_LIGHT_AREA) ? (uint32_t)pt->shape : 0u;
+            float sc_raw = pt->shaft_contrast > 0.0f ? pt->shaft_contrast : 0.72f;
+            if (sc_raw > 1.0f) sc_raw = 1.0f;
+            uint32_t sc_q = (uint32_t)(sc_raw * 31.0f + 0.5f) & 0x1Fu;
+            float sr_raw = pt->shaft_streaks > 0.5f ? pt->shaft_streaks : 4.0f;
+            if (sr_raw < 2.0f) sr_raw = 2.0f;
+            if (sr_raw > 12.0f) sr_raw = 12.0f;
+            uint32_t sr_q = (uint32_t)(sr_raw + 0.5f) & 0x0Fu;
             uint32_t packed_flags = ((uint32_t)pt->flags & 0x0Fu) | (shape << 4)
-                                  | (((uint32_t)pt->flags & 0x30u) << 2);
+                                  | (((uint32_t)pt->flags & 0x30u) << 2)
+                                  | (pt->casts_shadows ? 0x100u : 0u)
+                                  | (sc_q << 9) | (sr_q << 14);
             if (pt->flags & NSHVC_PLIGHT_RIFT_LENS) {
                 has_rift_lens = 1;
             }
@@ -54,6 +63,8 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
             if (cone < 5.0f) cone = 5.0f;
             if (cone > 88.0f) cone = 88.0f;
             float half_w = (shape == NSHVC_LIGHT_AREA && pt->width > 0.0f) ? (pt->width * 0.5f) : 0.0f;
+            float shaft = (shape != NSHVC_LIGHT_POINT && pt->shaft_strength > 0.0f)
+                        ? (pt->shaft_strength > 1.0f ? 1.0f : pt->shaft_strength) : 0.0f;
             pack_f(f, b + 0, pt->x);
             pack_f(f, b + 1, pt->y);
             pack_f(f, b + 2, pt->radius);
@@ -63,7 +74,7 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
             pack_f(f, b + 6, pt->b);
             pack_f(f, b + 7, pt->intensity);
             pack_f(f, b + 8, pt->falloff > 0.0f ? pt->falloff : 2.0f);
-            pack_f(f, b + 9, pt->casts_shadows ? 1.0f : 0.0f);
+            pack_f(f, b + 9, shaft);
             pack_f(f, b + 10, (float)packed_flags);
             pack_f(f, b + 11, pt->shimmer > 0.0f ? pt->shimmer : 1.0f);
             pack_f(f, b + 12, cosf(rad));
@@ -96,6 +107,28 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
             pack_f(f, b + 1, r->y0);
             pack_f(f, b + 2, r->x1);
             pack_f(f, b + 3, r->y1);
+        }
+    }
+    if (L->blocker_count) {
+        blocker_off = eng_scene_data_words((size_t)L->blocker_count * 8);
+        for (k = 0; k < L->blocker_count; k++) {
+            const nshvc_light_blocker *bl = &L->blockers[k];
+            uint32_t b = blocker_off + k * 8;
+            float dx = bl->x1 - bl->x0;
+            float dy = bl->y1 - bl->y0;
+            float len2 = dx * dx + dy * dy;
+            float len = len2 > 0.25f ? sqrtf(len2) : 0.0f;
+            float inv_len2 = len > 0.0f ? (1.0f / len2) : 0.0f;
+            float op = bl->opacity > 0.0f ? (bl->opacity > 1.0f ? 1.0f : bl->opacity) : 1.0f;
+            float soft = bl->softness > 0.0f ? bl->softness : 6.0f;
+            pack_f(f, b + 0, bl->x0);
+            pack_f(f, b + 1, bl->y0);
+            pack_f(f, b + 2, dx);
+            pack_f(f, b + 3, dy);
+            pack_f(f, b + 4, op);
+            pack_f(f, b + 5, soft);
+            pack_f(f, b + 6, len);
+            pack_f(f, b + 7, inv_len2);
         }
     }
 
@@ -159,9 +192,21 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
     u->i[6][0] = pack_f_i32(L->map_offset_x);
     u->i[6][1] = pack_f_i32(L->map_offset_y);
     u->i[6][2] = pack_f_i32(L->time_sec);
-    u->i[6][3] = 0;
+    u->i[6][3] = pack_f_i32(L->canopy_dapple > 0.0f ? (L->canopy_dapple > 1.0f ? 1.0f : L->canopy_dapple) : 0.0f);
+    u->i[7][0] = (int32_t)blocker_off;
+    u->i[7][1] = (int32_t)L->blocker_count;
+    u->i[7][2] = 0;
+    u->i[7][3] = 0;
     d->tex[0] = scene_tex;
     d->tex[10] = who_tex;
+
+    if (L->debug_guides) {
+        rr_uniform u_copy = *u;
+        rr_uniform *ug;
+        rr_cmd *dg = eng_scene_draw(P_LIGHT2D_GUIDES, &ug);
+        *ug = u_copy;
+        dg->blend = RR_BLEND_OVER;
+    }
 }
 
 const eng_scene_pass eng_light2d = {
