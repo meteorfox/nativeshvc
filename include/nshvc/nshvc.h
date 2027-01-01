@@ -712,6 +712,8 @@ typedef struct nshvc_point_light {
     float cone_deg;             /* SPOT/AREA half-angle spread in degrees (0 defaults to 45 SPOT / 70 AREA) */
     float width;                /* AREA aperture width in picture dots (perpendicular to dir_angle) */
     float shaft_strength;       /* 0..1 volumetric god-ray light shaft strength for SPOT/AREA lights */
+    float shaft_contrast;       /* 0..1 darker shadow-streak depth inside the shaft (<= 0 defaults to 0.72) */
+    float shaft_streaks;        /* 2..10 fluted ray/streak count across the beam (<= 0 defaults to 4.0) */
 } nshvc_point_light;
 
 typedef struct nshvc_light_blocker {

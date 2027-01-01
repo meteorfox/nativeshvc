@@ -5,10 +5,12 @@
  */
 
 /* Volumetric light shaft contribution along a SPOT (1) or AREA (2) beam.
+ * Carves distinct darker shadow streaks between sunlit fingers (window mullions / canopy gaps).
  * Returns a scalar intensity factor to multiply by (lcol * intensity * blk_vis). */
 float eval_volumetric_shaft(vec2 pos, vec2 lpos, vec2 emit_dir, vec2 tang,
                             int lshape, float half_w, float cos_cone, float radius,
-                            float shaft_strength, float time_sec, int style)
+                            float shaft_strength, float shaft_contrast, float shaft_streaks,
+                            float time_sec, int style)
 {
     if (shaft_strength <= 0.001 || lshape == 0)
         return 0.0;
@@ -22,17 +24,24 @@ float eval_volumetric_shaft(vec2 pos, vec2 lpos, vec2 emit_dir, vec2 tang,
     float tan_cone = sqrt(max(1.0 - cos_cone * cos_cone, 0.0)) / max(cos_cone, 0.08);
     float beam_hw = (lshape == 2 ? half_w : 2.5) + max(fwd, 0.0) * tan_cone * 0.92;
     float u_lat = lat / max(beam_hw, 1.0);
-    if (abs(u_lat) >= 1.06)
+    if (abs(u_lat) >= 1.04)
         return 0.0;
 
     float t_slow = (style == 1) ? (floor(time_sec * 10.0) / 10.0) : time_sec;
-    /* Subtle windowpane / dust-curtain fluted rays across the beam width. */
-    float rays = 0.68 + 0.18 * cos(u_lat * 9.42478) + 0.14 * sin(u_lat * 15.708 + t_slow * 0.42);
-    float side_env = 1.0 - smoothstep(0.60, 1.06, abs(u_lat));
-    float fwd_in = smoothstep(-1.5, 8.0, fwd);
-    float fwd_out = pow(clamp(1.0 - fwd / max(radius, 1.0), 0.0, 1.0), 1.35);
-    float veil = 0.90 + 0.10 * sin(fwd * 0.085 - t_slow * 0.70 + u_lat * 3.1);
-    return shaft_strength * rays * side_env * fwd_in * fwd_out * veil * 0.34;
+    /* Fluted sunlit fingers separated by distinct darker mullion/curtain shadow streaks.
+       Primary periodic streaks + subtle asymmetric secondary streak that breathes slowly. */
+    float freq = max(shaft_streaks, 2.0) * 3.14159265;
+    float w1 = cos(u_lat * freq);
+    float w2 = sin(u_lat * (freq * 1.58) + 0.75 + t_slow * 0.24);
+    float raw_band = w1 * 0.72 + w2 * 0.28;
+    float streak_band = smoothstep(-0.35, 0.62, raw_band);
+    float rays = mix(1.0, 0.06 + 1.18 * streak_band, clamp(shaft_contrast, 0.0, 1.0));
+
+    float side_env = 1.0 - smoothstep(0.62, 1.04, abs(u_lat));
+    float fwd_in = smoothstep(-1.5, 7.0, fwd);
+    float fwd_out = pow(clamp(1.0 - fwd / max(radius, 1.0), 0.0, 1.0), 1.32);
+    float veil = 0.92 + 0.08 * sin(fwd * 0.075 - t_slow * 0.55 + u_lat * 2.6);
+    return shaft_strength * rays * side_env * fwd_in * fwd_out * veil * 0.36;
 }
 
 /* World-space swaying sunlit leaf gaps (komorebi) for forested/canopy maps.

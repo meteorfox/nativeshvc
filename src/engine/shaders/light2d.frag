@@ -831,9 +831,11 @@ void main()
                 float shaft_str = clamp(wf(b + 9), 0.0, 1.0);
                 float surf_mask = is_sprite ? 0.55 : bg_detail;
                 if (shaft_str > 0.001 && surf_mask > 0.001) {
+                    float shaft_con = float((lflags >> 9) & 31) * (1.0 / 31.0);
+                    float shaft_cnt = float((lflags >> 14) & 15);
                     float sh_amt = eval_volumetric_shaft(pos, lpos, emit_dir, tang, lshape,
                                                          half_w, cos_cone, radius, shaft_str,
-                                                         time_sec, style);
+                                                         shaft_con, shaft_cnt, time_sec, style);
                     if (sh_amt > 0.001) {
                         glow_add += lcol * (intensity * sh_amt * blk_vis * surf_mask);
                     }

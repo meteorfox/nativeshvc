@@ -44,9 +44,17 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
             const nshvc_point_light *pt = &L->lights[k];
             uint32_t b = light_off + k * 16;
             uint32_t shape = (pt->shape <= NSHVC_LIGHT_AREA) ? (uint32_t)pt->shape : 0u;
+            float sc_raw = pt->shaft_contrast > 0.0f ? pt->shaft_contrast : 0.72f;
+            if (sc_raw > 1.0f) sc_raw = 1.0f;
+            uint32_t sc_q = (uint32_t)(sc_raw * 31.0f + 0.5f) & 0x1Fu;
+            float sr_raw = pt->shaft_streaks > 0.5f ? pt->shaft_streaks : 4.0f;
+            if (sr_raw < 2.0f) sr_raw = 2.0f;
+            if (sr_raw > 12.0f) sr_raw = 12.0f;
+            uint32_t sr_q = (uint32_t)(sr_raw + 0.5f) & 0x0Fu;
             uint32_t packed_flags = ((uint32_t)pt->flags & 0x0Fu) | (shape << 4)
                                   | (((uint32_t)pt->flags & 0x30u) << 2)
-                                  | (pt->casts_shadows ? 0x100u : 0u);
+                                  | (pt->casts_shadows ? 0x100u : 0u)
+                                  | (sc_q << 9) | (sr_q << 14);
             if (pt->flags & NSHVC_PLIGHT_RIFT_LENS) {
                 has_rift_lens = 1;
             }
