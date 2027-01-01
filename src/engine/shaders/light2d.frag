@@ -17,7 +17,8 @@
      i[3].w  : flags: bit 0 = dir_casts_shadows, bit 1 = debug_guides overlay
      i[4].xyz: shadow_softness, body_shade, contact_ao (fixed-point * 1000)
      i[5].xyzw: float bits for cloud_shadow, cloud_offset_x, cloud_offset_y, water_shimmer
-     i[6].xyz : float bits for map_offset_x, map_offset_y, time_sec
+     i[6].xyzw: float bits for map_offset_x, map_offset_y, time_sec, canopy_dapple
+     i[7].xy  : blocker_offset (word index in data.w), blocker_count
      f[4].z  : dir_shadow_scale, f[4].w : shadow_length multiplier
      f[5].xyz: ambient RGB, f[5].w : screen_bright (0..1)
      f[6].x  : rim_strength, f[6].y : warmth_lift, f[6].zw : unit dir_x, dir_y toward sun/moon
@@ -28,6 +29,9 @@ layout(location = 1) in vec2 v_p;
 layout(location = 0) out vec4 o;
 
 float wf(int idx) { return uintBitsToFloat(data.w[idx]); }
+
+#include "light2d_blockers.glsl"
+#include "light2d_atmosphere.glsl"
 
 vec3 sample_scene(ivec2 last, ivec2 shake_dot, vec2 step_px)
 {
@@ -417,7 +421,6 @@ void main()
     int shadow_off = u.i[2].w;
     int shadow_cnt = u.i[3].x;
     bool dir_casts = (u.i[3].w & 1) != 0;
-    bool show_guides = (u.i[3].w & 2) != 0;
     bool has_rift_lens = (u.i[3].w & 4) != 0;
 
     float shadow_softness = clamp(float(u.i[4].x) * 0.001, 0.0, 1.0);
@@ -649,6 +652,7 @@ void main()
             bool bg_only = (lflags & 8) != 0;
             bool rim_only = (lflags & 64) != 0;
             bool rift_lens = (lflags & 128) != 0;
+            bool casts = (lflags & 256) != 0;
             if (bg_only && is_sprite)
                 continue;
             if (rim_only && (!is_sprite || rim_edge <= 0.01))
@@ -664,7 +668,6 @@ void main()
             vec3 lcol = vec3(wf(b + 4), wf(b + 5), wf(b + 6));
             float intensity = wf(b + 7);
             float falloff = max(wf(b + 8), 0.25);
-            float casts = wf(b + 9);
             float shimmer = wf(b + 11);
             vec2 emit_dir = vec2(wf(b + 12), wf(b + 13));
             float cos_cone = clamp(wf(b + 14), 0.02, 0.996);
@@ -768,6 +771,16 @@ void main()
                     continue;
             }
 
+            /* Analytic 2D wall light blockers: zero cost when blocker_cnt == 0.
+               Skipped for pixels outside the light's shape/reach; blocks diffuse, bounce,
+               volumetric god-ray shafts, and sprite rim highlights uniformly. */
+            float blk_vis = 1.0;
+            if (u.i[7].y > 0 && d < (floor_up ? radius * 3.20 : radius)) {
+                blk_vis = eval_blockers_vis(pos, lpos, lshape, tang, half_w, u.i[7].x, u.i[7].y);
+                if (blk_vis <= 0.001)
+                    continue;
+            }
+
             /* Upward architectural bounce from floor-level lights (NSHVC_PLIGHT_FLOOR_UP) onto tall stone
                pillars, arches, and walls above the flame: strongly bottom-lit and zero on empty dark void. */
             if (floor_up && !is_sprite && bg_detail > 0.001 && intensity > 0.02) {
@@ -798,7 +811,7 @@ void main()
                                                        + (1.0 - bg_edge) * 0.35);
                         float bottom_rim = max(dot(bg_normal, normalize(bdir + vec2(0.0, 0.90))), 0.0) * bg_edge;
                         float flick = mix(1.0, clamp(shimmer, 0.72, 1.38), 0.45);
-                        float b_amt = intensity * dist_w * height_w * above_w * flick * shape_mask;
+                        float b_amt = intensity * dist_w * height_w * above_w * flick * shape_mask * blk_vis;
                         /* Reflect off carved stone luminance so dark walls/pillars pick up rich blue under-glow */
                         emissive_add += lcol * (bg_refl * (relief * 1.55 + bottom_rim * 1.15) * b_amt * 1.25);
                     }
@@ -811,7 +824,21 @@ void main()
                 continue;
 
             float t = clamp((d - inner) / max(radius - inner, 0.001), 0.0, 1.0);
-            float att = pow(1.0 - t * t, falloff) * shape_mask;
+            float att = pow(1.0 - t * t, falloff) * shape_mask * blk_vis;
+
+            /* Volumetric god-ray light shaft along SPOT/AREA beams (clipped by wall blockers & room void). */
+            if (!rim_only && !rift_lens) {
+                float shaft_str = clamp(wf(b + 9), 0.0, 1.0);
+                float surf_mask = is_sprite ? 0.55 : bg_detail;
+                if (shaft_str > 0.001 && surf_mask > 0.001) {
+                    float sh_amt = eval_volumetric_shaft(pos, lpos, emit_dir, tang, lshape,
+                                                         half_w, cos_cone, radius, shaft_str,
+                                                         time_sec, style);
+                    if (sh_amt > 0.001) {
+                        glow_add += lcol * (intensity * sh_amt * blk_vis * surf_mask);
+                    }
+                }
+            }
 
             if (rim_only) {
                 if (d > 0.5) {
@@ -831,7 +858,7 @@ void main()
             /* Cast shadows projected away from this light onto shadow_layers */
             float vis = 1.0;
             float pt_sh = 0.0;
-            if (recv_shadow && casts > 0.5) {
+            if (recv_shadow && casts) {
                 for (int si = 0; si < shadow_cnt; si++) {
                     int sb = shadow_off + si * 8;
                     vec2 cpos = vec2(wf(sb + 0), wf(sb + 1));
@@ -973,6 +1000,19 @@ void main()
             total_light *= cloud_tint;
         }
 
+        /* World-space swaying dappled canopy lighting (komorebi) on forest terrain & grounded sprites */
+        if ((layer_bit & (shadow_mask | rim_mask)) != 0u) {
+            float canopy_dapple_amt = clamp(intBitsToFloat(u.i[6].w), 0.0, 1.0);
+            float dapple_w = canopy_dapple_amt * (is_sprite ? 1.0 : bg_detail);
+            if (dapple_w > 0.001) {
+                float sun_pool = eval_canopy_dapple(pos + map_offset, time_sec, style);
+                float shade_w = (1.0 - sun_pool) * dapple_w;
+                vec3 leaf_shade = mix(vec3(1.0), vec3(0.62, 0.72, 0.68), shade_w);
+                vec3 sun_tint = (dir_intensity > 0.05) ? dir_col : vec3(1.0, 0.94, 0.80);
+                total_light = total_light * leaf_shade + sun_tint * (sun_pool * dapple_w * 0.22);
+            }
+        }
+
         /* Classic 16-bit 2-frame stepped specular glints on sunlit water & shorelines (dimmed under clouds) */
         if (water_shimmer_amt > 0.001 && !is_sprite && (layer_bit & shadow_mask) != 0u) {
             float sun_open = clamp(1.0 - cloud_mask * cloud_shadow_amt * 2.20, 0.06, 1.0);
@@ -1004,229 +1044,6 @@ void main()
         if (style == 0) {
             float grain = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
             col = clamp(col + grain / 255.0 * smoothstep(0.005, 0.03, col), 0.0, 1.0);
-        }
-    }
-
-    /* Dev debug guides overlay (toggled with F10 or Dev Tools -> GUIDES):
-       crisp screen-space hairlines showing point light centers & radii, shadow caster foot anchors & boxes,
-       directional sun/moon compass, and unlit UI rectangle masks. Zero cost when disabled. */
-    if (show_guides) {
-        float px = clamp(max(fwidth(v_p.x), fwidth(v_p.y)), 0.12, 1.0);
-        float lw = max(px * 1.15, 0.26);
-
-        /* 1. Unlit UI mask rectangles (dashed magenta outline) */
-        for (int ri = 0; ri < rect_cnt; ri++) {
-            int rb = rect_off + ri * 4;
-            float rx0 = wf(rb + 0), ry0 = wf(rb + 1);
-            float rx1 = wf(rb + 2), ry1 = wf(rb + 3);
-            if (v_p.x >= rx0 - lw && v_p.x <= rx1 + lw && v_p.y >= ry0 - lw && v_p.y <= ry1 + lw) {
-                float d_edge = min(min(abs(v_p.x - rx0), abs(v_p.x - rx1)),
-                                   min(abs(v_p.y - ry0), abs(v_p.y - ry1)));
-                if (d_edge < lw * 1.1) {
-                    float dash = fract((v_p.x + v_p.y) * 0.22);
-                    if (dash < 0.55)
-                        col = mix(col, vec3(1.0, 0.35, 0.85), 0.72);
-                }
-            }
-        }
-
-        /* 2. Shadow casters: foot anchor baseline + center tick + dashed sprite bounding box */
-        for (int si = 0; si < shadow_cnt; si++) {
-            int sb = shadow_off + si * 8;
-            vec2 cpos = vec2(wf(sb + 0), wf(sb + 1));
-            float rx = max(wf(sb + 2), 1.0);
-            float h = max(wf(sb + 4), 1.0);
-            float kind = wf(sb + 6);
-            vec3 gcol = (kind < 0.5) ? vec3(0.22, 0.96, 1.0) : vec3(0.66, 0.96, 0.34);
-
-            float x0 = cpos.x - rx, x1 = cpos.x + rx;
-            float y0 = cpos.y - h,  y1 = cpos.y;
-            if (v_p.x >= x0 - 3.0 && v_p.x <= x1 + 3.0 && v_p.y >= y0 - 3.0 && v_p.y <= y1 + 3.0) {
-                /* Dashed bounding box */
-                if (v_p.x >= x0 - lw && v_p.x <= x1 + lw && v_p.y >= y0 - lw && v_p.y <= y1 + lw) {
-                    float d_box = min(min(abs(v_p.x - x0), abs(v_p.x - x1)),
-                                      min(abs(v_p.y - y0), abs(v_p.y - y1)));
-                    if (d_box < lw * 0.95 && fract((v_p.x + v_p.y) * 0.28) < 0.52)
-                        col = mix(col, gcol, 0.45);
-                }
-                /* Solid foot baseline along y = cpos.y */
-                if (v_p.x >= x0 && v_p.x <= x1 && abs(v_p.y - y1) < lw * 1.1)
-                    col = mix(col, gcol, 0.78);
-                /* Foot center cross tick */
-                vec2 df = abs(v_p - cpos);
-                if ((df.x < 2.2 && df.y < lw * 1.15) || (df.y < 2.2 && df.x < lw * 1.15))
-                    col = mix(col, vec3(1.0), 0.90);
-            }
-        }
-
-        /* 3. Local lights: POINT (rings+crosshair), SPOT (cone+arrow), AREA (window bar+beam+arrow) */
-        for (int li = 0; li < light_cnt; li++) {
-            int b = light_off + li * 16;
-            vec2 lpos = vec2(wf(b + 0), wf(b + 1));
-            float radius = max(wf(b + 2), 0.001);
-            float inner = clamp(wf(b + 3), 0.0, radius * 0.99);
-            vec3 lcol = vec3(wf(b + 4), wf(b + 5), wf(b + 6));
-            float casts = wf(b + 9);
-            int lflags = int(floor(wf(b + 10) + 0.5));
-            int lshape = (lflags >> 4) & 3;
-            vec2 emit_dir = vec2(wf(b + 12), wf(b + 13));
-            float cos_cone = clamp(wf(b + 14), 0.02, 0.996);
-            float half_w = max(wf(b + 15), 0.0);
-
-            vec2 dp = v_p - lpos;
-            float d = length(dp);
-            if (d > radius + half_w + lw * 3.0)
-                continue;
-
-            /* Bright normalized marker color so deep orange/blue lights stay vivid as hairlines */
-            float lmax = max(max(lcol.r, lcol.g), max(lcol.b, 0.01));
-            vec3 mcol = mix(lcol / lmax, vec3(1.0), 0.24);
-            bool is_core_sub = (lflags & (2 | 64)) != 0;
-            if (is_core_sub)
-                continue;
-
-            if (lshape == 0) {
-                /* POINT: Outer radius dashed ring */
-                float dr_out = abs(d - radius);
-                if (dr_out < lw * 1.05) {
-                    float segs = is_core_sub ? 20.0 : clamp(floor(radius * 0.42), 18.0, 48.0);
-                    float ang = atan(dp.y, dp.x) / 6.2831853 + 0.5;
-                    if (fract(ang * segs) < (is_core_sub ? 0.35 : 0.50))
-                        col = mix(col, mcol, is_core_sub ? 0.22 : 0.46);
-                }
-
-                /* Inner radius crisp dotted ring (primary lights only) */
-                if (!is_core_sub && inner > 1.5) {
-                    float dr_in = abs(d - inner);
-                    if (dr_in < lw * 0.95) {
-                        float ang = atan(dp.y, dp.x) / 6.2831853 + 0.5;
-                        if (fract(ang * 16.0) < 0.62)
-                            col = mix(col, mcol, 0.62);
-                    }
-                }
-
-                /* Center crosshair + diamond marker */
-                float arm = is_core_sub ? 1.8 : 4.2;
-                vec2 adp = abs(dp);
-                if (adp.x <= arm + lw && adp.y <= arm + lw) {
-                    bool in_halo = !is_core_sub &&
-                                   ((adp.x < arm + lw && adp.y < lw * 2.1) ||
-                                    (adp.y < arm + lw && adp.x < lw * 2.1));
-                    if (in_halo)
-                        col *= 0.45;
-                    float dm = adp.x + adp.y;
-                    if (!is_core_sub && abs(dm - 2.4) < lw * 1.1)
-                        col = mix(col, mcol, 0.88);
-                    if ((adp.x < arm && adp.y < lw * 1.05) || (adp.y < arm && adp.x < lw * 1.05))
-                        col = mix(col, mcol, is_core_sub ? 0.50 : 0.95);
-                    if (!is_core_sub && d < max(lw * 1.6, 0.75))
-                        col = vec3(1.0);
-                }
-            } else {
-                /* SPOT (1) or AREA (2) directional guide */
-                vec2 tang = vec2(-emit_dir.y, emit_dir.x);
-                float sin_cone = sqrt(max(1.0 - cos_cone * cos_cone, 0.0));
-                vec2 ray_p = emit_dir * cos_cone + tang * sin_cone;
-                vec2 ray_m = emit_dir * cos_cone - tang * sin_cone;
-                float fwd = dot(dp, emit_dir);
-                float lat = dot(dp, tang);
-
-                {
-                    /* Dashed side cone/beam rays */
-                    vec2 orig_p = lpos + tang * (lshape == 2 ? half_w : 0.0);
-                    vec2 orig_m = lpos - tang * (lshape == 2 ? half_w : 0.0);
-                    vec2 dp_p = v_p - orig_p;
-                    vec2 dp_m = v_p - orig_m;
-                    float pr_p = dot(dp_p, ray_p);
-                    float pe_p = abs(dp_p.x * (-ray_p.y) + dp_p.y * ray_p.x);
-                    float pr_m = dot(dp_m, ray_m);
-                    float pe_m = abs(dp_m.x * (-ray_m.y) + dp_m.y * ray_m.x);
-                    if ((pr_p >= 0.0 && pr_p <= radius && pe_p < lw * 1.05 && fract(pr_p * 0.22) < 0.55) ||
-                        (pr_m >= 0.0 && pr_m <= radius && pe_m < lw * 1.05 && fract(pr_m * 0.22) < 0.55)) {
-                        col = mix(col, mcol, 0.58);
-                    }
-
-                    /* Dashed outer reach arc within the beam */
-                    vec2 eff_g = (lshape == 2) ? (lpos + tang * clamp(lat, -half_w, half_w)) : lpos;
-                    float dg = length(v_p - eff_g);
-                    if (abs(dg - radius) < lw * 1.05 && fwd >= 0.0) {
-                        bool in_beam = (lshape == 1)
-                                     ? (d > 0.5 && dot(dp / d, emit_dir) >= cos_cone)
-                                     : (abs(lat) <= half_w + fwd * (sin_cone / max(cos_cone, 0.08)) + 1.0);
-                        if (in_beam) {
-                            float segs = clamp(floor(radius * 0.40), 16.0, 44.0);
-                            float ang = atan(dp.y, dp.x) / 6.2831853 + 0.5;
-                            if (fract(ang * segs) < 0.50)
-                                col = mix(col, mcol, 0.48);
-                        }
-                    }
-
-                    /* Direction arrow pointing along emit_dir */
-                    float alen = clamp(radius * 0.28, 10.0, 18.0);
-                    if (fwd >= 0.0 && fwd <= alen && abs(lat) < lw * 1.15)
-                        col = mix(col, mcol, 0.92);
-                    vec2 dt = v_p - (lpos + emit_dir * alen);
-                    float back = dot(dt, -emit_dir);
-                    float side = abs(dot(dt, tang));
-                    if (back >= 0.0 && back <= 4.2 && abs(side - back * 0.60) < lw * 1.15)
-                        col = mix(col, vec3(1.0), 0.92);
-
-                    if (lshape == 2) {
-                        /* AREA: Crisp glowing aperture bar with bright end-caps */
-                        if (abs(lat) <= half_w + lw * 1.5 && abs(fwd) < lw * 2.5)
-                            col *= 0.48;
-                        if (abs(lat) <= half_w + lw && abs(fwd) < lw * 1.55)
-                            col = mix(col, mcol, 0.96);
-                        if ((abs(abs(lat) - half_w) < 1.3 && abs(fwd) < 2.6) || d < max(lw * 1.7, 0.9))
-                            col = vec3(1.0);
-                    } else {
-                        /* SPOT: Center crosshair + diamond marker */
-                        vec2 adp = abs(dp);
-                        if (adp.x <= 4.2 + lw && adp.y <= 4.2 + lw) {
-                            float dm = adp.x + adp.y;
-                            if (abs(dm - 2.4) < lw * 1.1)
-                                col = mix(col, mcol, 0.90);
-                            if ((adp.x < 4.0 && adp.y < lw * 1.05) || (adp.y < 4.0 && adp.x < lw * 1.05))
-                                col = mix(col, mcol, 0.95);
-                            if (d < max(lw * 1.6, 0.75))
-                                col = vec3(1.0);
-                        }
-                    }
-                }
-            }
-        }
-
-        /* 4. Directional Sun / Moon compass in top-right corner */
-        if (dir_intensity > 0.001) {
-            vec2 comp_c = vec2(float(last.x) - 16.0, 16.0);
-            vec2 dc = v_p - comp_c;
-            float cd = length(dc);
-            if (cd < 12.2) {
-                float dmax = max(max(dir_col.r, dir_col.g), max(dir_col.b, 0.01));
-                vec3 dcol = mix(dir_col / dmax, vec3(1.0), 0.25);
-                if (cd < 11.2)
-                    col = mix(col, vec3(0.05, 0.07, 0.12), 0.62);
-                /* Outer compass circle */
-                if (abs(cd - 10.6) < lw * 1.1)
-                    col = mix(col, dcol, 0.85);
-                /* Subtle cardinal ticks */
-                if (cd > 8.6 && cd < 10.6 && (abs(dc.x) < lw * 0.9 || abs(dc.y) < lw * 0.9))
-                    col = mix(col, vec3(0.65, 0.72, 0.85), 0.60);
-                /* Ray from center toward dir_vec (sun/moon position) */
-                float proj = dot(dc, dir_vec);
-                float perp_d = abs(dc.x * (-dir_vec.y) + dc.y * dir_vec.x);
-                if (proj >= 0.0 && proj <= 8.4 && perp_d < lw * 1.15)
-                    col = mix(col, dcol, 0.95);
-                /* Sun/moon glowing dot at tip of dir_vec */
-                if (length(dc - dir_vec * 8.2) < 1.9)
-                    col = mix(col, vec3(1.0), 0.95);
-                /* Subtle opposite shadow-cast direction stub (-dir_vec) */
-                if (proj < 0.0 && proj >= -5.2 && perp_d < lw * 0.9)
-                    col = mix(col, vec3(0.30, 0.82, 0.96), 0.70);
-                /* Center pivot dot */
-                if (cd < 1.0)
-                    col = vec3(1.0);
-            }
         }
     }
 

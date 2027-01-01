@@ -57,6 +57,7 @@ static nshvc_lighting lighting;
 static nshvc_point_light lights_buf[NSHVC_LIGHTS_MAX];
 static nshvc_shadow_caster shadows_buf[NSHVC_SHADOWS_MAX];
 static nshvc_rect unlit_rects_buf[NSHVC_UNLIT_RECTS_MAX];
+static nshvc_light_blocker blockers_buf[NSHVC_BLOCKERS_MAX];
 static nshvc_particles particles;
 static nshvc_particle particles_buf[NSHVC_PARTICLES_MAX];
 static nshvc_rect particle_rects_buf[NSHVC_UNLIT_RECTS_MAX];
@@ -680,12 +681,15 @@ void nshvc_lighting_set(const nshvc_lighting *l)
     lighting.lights = lights_buf;
     lighting.shadows = shadows_buf;
     lighting.unlit_rects = unlit_rects_buf;
+    lighting.blockers = blockers_buf;
     if (l->light_count > NSHVC_LIGHTS_MAX)
         lighting.light_count = NSHVC_LIGHTS_MAX;
     if (l->shadow_count > NSHVC_SHADOWS_MAX)
         lighting.shadow_count = NSHVC_SHADOWS_MAX;
     if (l->unlit_rect_count > NSHVC_UNLIT_RECTS_MAX)
         lighting.unlit_rect_count = NSHVC_UNLIT_RECTS_MAX;
+    if (l->blocker_count > NSHVC_BLOCKERS_MAX)
+        lighting.blocker_count = NSHVC_BLOCKERS_MAX;
     if (lighting.light_count && l->lights)
         memcpy(lights_buf, l->lights, lighting.light_count * sizeof *lights_buf);
     else
@@ -698,6 +702,10 @@ void nshvc_lighting_set(const nshvc_lighting *l)
         memcpy(unlit_rects_buf, l->unlit_rects, lighting.unlit_rect_count * sizeof *unlit_rects_buf);
     else
         lighting.unlit_rect_count = 0;
+    if (lighting.blocker_count && l->blockers)
+        memcpy(blockers_buf, l->blockers, lighting.blocker_count * sizeof *blockers_buf);
+    else
+        lighting.blocker_count = 0;
 }
 
 void nshvc_particles_set(const nshvc_particles *p)
