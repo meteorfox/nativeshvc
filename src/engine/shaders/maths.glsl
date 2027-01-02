@@ -210,5 +210,17 @@ vec4 nshvc_maths(vec3 col, float flag, vec2 p, vec2 hh)
         }
         r = z + (z >> 5u);
     }
-    return vec4(vec3(r) / 255.0, nshvc_noted(flag));
+    float noted = nshvc_noted(flag);
+    if (maths && !use_fixed && !transparent && fract(flag) > 0.0) {
+        uint sa = uint(other.a * 255.0 + 0.5);
+        if (sa >= 144u && sa <= 224u) {
+            uint main_id = uint(noted * 8.0 + 0.5);
+            uint sub_id = (sa - 128u + 8u) >> 4u;
+            if (main_id >= 1u && main_id <= 6u && sub_id >= 1u && sub_id <= 5u) {
+                uint base = (main_id * 255u + 4u) >> 3u;
+                noted = float(base + sub_id) / 255.0;
+            }
+        }
+    }
+    return vec4(vec3(r) / 255.0, noted);
 }

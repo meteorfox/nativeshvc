@@ -310,10 +310,11 @@ static int enabled(const nshvc_layer *l, int v) { return sub_screen(v) ? l->enab
    for a hires row's even half-columns); in the sub screen's, 1, that a layer
    is there */
 static int noting;      /* the main screen is being drawn with the layer each dot shows as its alpha, as V_WHO has it (maths.glsl nshvc_noted) */
+static int noting_sub;  /* the sub screen is being drawn with its layer ID in alpha byte 128+(bit+1)*16 (always >= 0.5 for maths.glsl) */
 static float flag_of(int v, const eng_state *s, int bit)
 {
     if (v == V_SUB)
-        return 1.0f;
+        return noting_sub ? (float)(128 + (bit + 1) * 16) / 255.0f : 1.0f;
     if (v == V_WHO)
         return (float)(bit + 1) / 8.0f;
     return ((s->b.layers >> bit) & 1 ? 1.0f : 0.0f) + (noting && v == V_MAIN ? (float)(bit + 1) / 16.0f : 0.0f);
@@ -1887,7 +1888,7 @@ static void spr_group(const Ctx *c, const eng_state *s, const float *box)
         d = draw(runs[k].solid ? (p2 ? P_SPRITES_SOLID_P2 : P_SPRITES_SOLID) : (p2 ? P_SPRITES_P2 : P_SPRITES), &u);
         rect_of(u, box[0], box[1], box[2], box[3]);
         u->f[3][0] = flag_of(v, s, 4);
-        u->f[3][1] = v == V_SUB ? 1.0f : v == V_WHO ? u->f[3][0] : u->f[3][0] - floorf(u->f[3][0]);
+        u->f[3][1] = v == V_SUB ? u->f[3][0] : v == V_WHO ? u->f[3][0] : u->f[3][0] - floorf(u->f[3][0]);
         u->f[3][2] = P->obj_interlace ? 2.0f : 1.0f;    /* texel rows to a screen row */
         for (p = 0; p < 4; p++)
             u->f[4][p] = depth_of(zobj(s->m, p));
@@ -3389,7 +3390,9 @@ static void dots_picture(void)
     rr_cmd *d;
     if (any_state(need_sub)) {
         sub_tex = RR_TEX_SIDE0 - DOTS_SUB;
+        noting_sub = (nact && need_who && layers_told());
         dots_pass(DOTS_SUB, V_SUB, P->w, 0);
+        noting_sub = 0;
     }
     if (nact) {
         size_t nfull = 0, fi;
@@ -3614,8 +3617,22 @@ static void compose_scene(rr_frame *f, const eng_picture *p)
         dots_apart(-1);
         sub_tex = sub;
     }
+    const eng_scene_pass *nonfine_act[8];
+    int nonfine_need_who = 0;
+    size_t nonfine_nact = 0, nonfine_nfull = 0;
+    int nonfine_use_noted = 0;
+    if (!fine_scene_passes) {
+        size_t i;
+        nonfine_nact = collect_scene_passes(nonfine_act, sizeof nonfine_act / sizeof nonfine_act[0], &nonfine_need_who);
+        for (i = 0; i < nonfine_nact; i++)
+            if (!nonfine_act[i]->in_place)
+                nonfine_nfull++;
+        nonfine_use_noted = (nonfine_nact && nonfine_nfull > 0 && nonfine_need_who && layers_told() && rr_samples() == 1);
+    }
     if (any_state(need_sub)) {
+        noting_sub = (fine_scene_passes && layers_told()) || nonfine_use_noted;
         target_pass(RR_TARGET_EXTRA0, V_SUB);
+        noting_sub = 0;
         pass_end();
     }
     if (any_state(need_aux)) {
@@ -3623,19 +3640,13 @@ static void compose_scene(rr_frame *f, const eng_picture *p)
         pass_end();
     }
     if (!fine_scene_passes) {
-        const eng_scene_pass *act[8];
-        int need_who = 0;
-        size_t nact = collect_scene_passes(act, sizeof act / sizeof act[0], &need_who);
-        if (nact) {
-            size_t nfull = 0, i = 0;
-            for (i = 0; i < nact; i++)
-                if (!act[i]->in_place)
-                    nfull++;
-            if (nfull == 0) {
+        if (nonfine_nact) {
+            size_t i;
+            if (nonfine_nfull == 0) {
                 /* Only in-place blend passes active (e.g. particles without lighting): draw straight into window. */
                 target_pass(RR_TARGET_WINDOW, V_MAIN);
-                for (i = 0; i < nact; i++)
-                    act[i]->emit(F, P, 0, 0, 1);
+                for (i = 0; i < nonfine_nact; i++)
+                    nonfine_act[i]->emit(F, P, 0, 0, 1);
                 show_rects();
                 overlay_draws();
                 pass_end();
@@ -3643,19 +3654,23 @@ static void compose_scene(rr_frame *f, const eng_picture *p)
             }
             {
                 int32_t src_tex = RR_TEX_SIDE0 - SCENE_PASS_SRC;
-                int32_t who_tex = need_who ? RR_TEX_SIDE0 - SCENE_PASS_WHO : 0;
+                int32_t who_tex = nonfine_need_who ? (nonfine_use_noted ? src_tex : RR_TEX_SIDE0 - SCENE_PASS_WHO) : 0;
                 scene_passed = 1;
+                noting = nonfine_use_noted;
                 target_pass(RR_TARGET_SIDE, V_MAIN);
+                noting = 0;
                 F->passes[F->npasses - 1].layer = SCENE_PASS_SRC;
                 F->passes[F->npasses - 1].samples = (uint32_t)rr_samples();
+                if (nonfine_use_noted)
+                    F->passes[F->npasses - 1].clear[3] = 0.0f;
                 pass_end();
-                if (need_who) {
+                if (nonfine_need_who && !nonfine_use_noted) {
                     target_pass(RR_TARGET_SIDE, V_WHO);
                     F->passes[F->npasses - 1].layer = SCENE_PASS_WHO;
                     F->passes[F->npasses - 1].samples = 1;
                     pass_end();
                 }
-                emit_scene_pass_chain(act, nact, src_tex, who_tex, 1);
+                emit_scene_pass_chain(nonfine_act, nonfine_nact, src_tex, who_tex, 1);
                 return;
             }
         }
@@ -4329,6 +4344,7 @@ void eng_compose(rr_frame *f, const eng_picture *p)
     F = f;
     P = p;
     raster_w = raster_h = raster_points = nareas = dots_only = apart = scene_passed = fine_scene_passes = 0;
+    noting_sub = 0;
     scene_pass_sx = scene_pass_sy = 1.0f;
     nany_seen = 0;
     fine = shader ? 0 : fine_times(&across, &down);

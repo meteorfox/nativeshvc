@@ -657,10 +657,39 @@ void nshvc_text_input(int on);
 #ifdef NSHVC_LIGHT2D
 /* ---- 2D scene lighting (optional pre-picture-shader pass, per picture) -------------- */
 
-#define NSHVC_LIGHTS_MAX      64
-#define NSHVC_SHADOWS_MAX     64
-#define NSHVC_UNLIT_RECTS_MAX 4
-#define NSHVC_BLOCKERS_MAX    24
+#define NSHVC_LIGHTS_MAX          64
+#define NSHVC_SHADOWS_MAX         64
+#define NSHVC_UNLIT_RECTS_MAX     4
+#define NSHVC_BLOCKERS_MAX        24
+#define NSHVC_SHAFT_PROFILES_MAX  16
+#define NSHVC_SHAFT_PROFILE_WIDTH 64
+#define NSHVC_GOBOS_MAX           16
+#define NSHVC_GOBO_SIZE           64 /* 64x64 RGBA8 per slot in a 256x256 (4x4) atlas */
+
+enum {
+    NSHVC_SHAFT_PROFILE_WRAP = 1u << 0 /* seamless repeating profile for drifting overlays/canopy */
+};
+
+typedef enum nshvc_shaft_motion {
+    NSHVC_SHAFT_MOTION_NONE          = 0, /* static primary profile (1 fetch) */
+    NSHVC_SHAFT_MOTION_DUAL_SWAY     = 1, /* opposing-phase pinch-sway (2 fetches) */
+    NSHVC_SHAFT_MOTION_OVERLAY_DRIFT = 2, /* static primary x drifting secondary (2 fetches) */
+    NSHVC_SHAFT_MOTION_SWELL         = 3  /* slow intensity swell (1 fetch) */
+} nshvc_shaft_motion;
+
+enum {
+    NSHVC_SHAFT_MIRROR = 1u << 0 /* horizontally mirror 1D shaft profile UV */
+};
+
+/* Registers or updates a 1D RGBA occluder profile in slot 1..15 (slot 0 is built-in procedural fluted).
+ * Pixels are 0xAARRGGBB (alpha = light transmittance, rgb = filter tint e.g. stained glass).
+ * Pre-convolves 8 Gaussian penumbra blur rows on CPU for deterministic cross-GPU softening. */
+void nshvc_lighting_shaft_profile_set(uint8_t slot, const uint32_t *rgba, uint32_t width, uint32_t flags);
+
+/* Registers or updates a 2D RGBA projected gobo pattern in slot 1..15 (slot 0 = none).
+ * Pixels are 0xAARRGGBB (alpha = light transmittance, rgb = filter tint e.g. stained glass).
+ * Bilinearly resampled into a 64x64 tile in a 256x256 (4x4) atlas bound on tc2. */
+void nshvc_lighting_gobo_set(uint8_t slot, const uint32_t *rgba, uint32_t width, uint32_t height, uint32_t flags);
 
 enum {
     NSHVC_LIGHT_BG1      = 1u << 0,
@@ -711,9 +740,23 @@ typedef struct nshvc_point_light {
     float dir_angle;            /* SPOT/AREA emit direction in degrees (0=+X, 90=+Y down, 180=-X, 270=-Y) */
     float cone_deg;             /* SPOT/AREA half-angle spread in degrees (0 defaults to 45 SPOT / 70 AREA) */
     float width;                /* AREA aperture width in picture dots (perpendicular to dir_angle) */
-    float shaft_strength;       /* 0..1 volumetric god-ray light shaft strength for SPOT/AREA lights */
-    float shaft_contrast;       /* 0..1 darker shadow-streak depth inside the shaft (<= 0 defaults to 0.72) */
-    float shaft_streaks;        /* 2..10 fluted ray/streak count across the beam (<= 0 defaults to 4.0) */
+    float shaft_strength;           /* 0..1 volumetric god-ray light shaft strength for SPOT/AREA lights */
+    float shaft_contrast;           /* 0..1 darker shadow-streak depth inside the shaft (<= 0 defaults to 0.72) */
+    float shaft_streaks;            /* 2..10 fluted ray/streak count for slot 0 (<= 0 defaults to 4.0) */
+    uint8_t shaft_profile;          /* 0: built-in fluted, 1..15: registered 1D RGBA profile slot */
+    uint8_t shaft_secondary_profile;/* 0: none/same as primary, 1..15: secondary slot for DUAL_SWAY/OVERLAY_DRIFT */
+    uint8_t shaft_motion;           /* nshvc_shaft_motion */
+    uint8_t shaft_flags;            /* NSHVC_SHAFT_* bitmask (e.g. NSHVC_SHAFT_MIRROR) */
+    float shaft_blur;               /* 0..1 distance-driven penumbra softening along beam travel */
+    float shaft_gobo;               /* 0..1 floor & sprite gobo projection coupling strength */
+    float shaft_uv_scale;           /* horizontal profile UV scale (<= 0 defaults to 1.0) */
+    float shaft_uv_offset;          /* horizontal profile UV offset */
+    uint8_t gobo_profile;           /* 0: none / 1D-only fallback, 1..15: registered 2D RGBA gobo slot */
+    float gobo_start;               /* 0..1 normalized start distance along beam where 2D gobo lands */
+    float gobo_end;                 /* 0..1 normalized end distance along beam (<= gobo_start defaults to 1.0) */
+    float gobo_width;               /* horizontal landing width scale (<= 0 defaults to 1.0) */
+    float gobo_angle;               /* -90..+90 deg projection angle offset relative to dir_angle */
+    float gobo_offset_x;            /* -128..+128 dots lateral shift of projected gobo patch */
 } nshvc_point_light;
 
 typedef struct nshvc_light_blocker {
@@ -745,6 +788,7 @@ typedef struct nshvc_lighting {
     uint8_t dir_casts_shadows;  /* 1: shadow casters project parallel shadows away from (dir_x, dir_y) */
     uint8_t shadow_style;       /* nshvc_shadow_style: 0=oval shape, 1=inferred from sprite silhouette */
     uint8_t debug_guides;       /* 1: draw dev light, shadow-caster, directional & UI guide overlays */
+    uint8_t mask_void;          /* 1: skip lighting on pure-black/flat dark exterior room void */
     float shadow_length;        /* cast shadow length multiplier (0 defaults to 1.0) */
     float shadow_softness;      /* 0..1 shadow edge softness (<= 0 uses crisp default) */
     float body_shade;           /* 0..1 directional front/back sprite shading contrast */
