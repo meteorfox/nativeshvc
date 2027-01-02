@@ -120,6 +120,69 @@ bool eval_shaft_field(vec2 pos, vec2 lpos, vec2 emit_dir, vec2 tang,
     return true;
 }
 
+/* Samples a registered 2D RGBA projected gobo (slot 1..15) in the 256x256 (4x4) atlas on tc2.
+ * rgb = chromatic filter tint (e.g. stained glass), a = light transmittance. */
+vec4 sample_gobo_atlas(int slot, vec2 uv)
+{
+    if (slot <= 0 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+        return vec4(0.0);
+    float tx = float(slot & 3) * 64.0;
+    float ty = float(slot >> 2) * 64.0;
+    vec2 px = vec2(tx, ty) + clamp(uv, 0.0, 1.0) * 63.0 + 0.5;
+    return textureLod(tc2, px * (1.0 / 256.0), 0.0);
+}
+
+/* Evaluates a 2D projected gobo landing patch in normalized beam depth [gobo_start, gobo_end].
+ * v is flipped so the bottom sill lands nearest the emitter and an arched apex projects furthest. */
+bool eval_gobo_patch(vec2 pos, vec2 lpos, vec2 emit_dir, vec2 tang,
+                     int lshape, float half_w, float cos_cone, float radius,
+                     int gobo_slot, float gobo_start, float gobo_end, float gobo_width,
+                     float gobo_angle_deg, float gobo_offset_x,
+                     bool mirror, out vec3 out_tint, out float out_trans, out float out_mask)
+{
+    out_tint = vec3(1.0);
+    out_trans = 0.0;
+    out_mask = 0.0;
+    if (gobo_slot <= 0 || lshape == 0)
+        return false;
+
+    vec2 g_dir = emit_dir;
+    vec2 g_tang = tang;
+    if (abs(gobo_angle_deg) >= 0.05) {
+        float ar = gobo_angle_deg * 0.01745329252;
+        float ca = cos(ar);
+        float sa = sin(ar);
+        g_dir = emit_dir * ca + tang * sa;
+        g_tang = vec2(-g_dir.y, g_dir.x);
+    }
+
+    vec2 rel = (pos - lpos) - tang * gobo_offset_x;
+    float fwd = dot(rel, g_dir);
+    float s_dist = gobo_start * radius;
+    float e_dist = gobo_end * radius;
+    if (fwd < s_dist || fwd > e_dist)
+        return false;
+
+    float v_gobo = (fwd - s_dist) / max(e_dist - s_dist, 1.0);
+    float tan_cone = sqrt(max(1.0 - cos_cone * cos_cone, 0.0)) / max(cos_cone, 0.08);
+    float patch_hw = ((lshape == 2 ? half_w : 2.5) + max(fwd, 0.0) * tan_cone * 0.92) * gobo_width;
+    float u_lat = dot(rel, g_tang) / max(patch_hw, 1.0);
+    if (abs(u_lat) > 1.0)
+        return false;
+
+    float u = u_lat * 0.5 + 0.5;
+    if (mirror)
+        u = 1.0 - u;
+    float v = 1.0 - v_gobo;
+    vec4 g = sample_gobo_atlas(gobo_slot, vec2(u, v));
+    float fu = smoothstep(0.0, 0.05, min(u, 1.0 - u));
+    float fv = smoothstep(0.0, 0.05, min(v_gobo, 1.0 - v_gobo));
+    out_tint = g.rgb;
+    out_trans = g.a;
+    out_mask = fu * fv;
+    return true;
+}
+
 /* World-space swaying sunlit leaf gaps (komorebi) for forested/canopy maps.
  * Returns 0.0 in deep leaf shade and 1.0 inside sunlit canopy openings. */
 float eval_canopy_dapple(vec2 world_pos, float time_sec, int style)

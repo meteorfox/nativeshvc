@@ -79,7 +79,7 @@ void main()
 
     /* 3. Local lights: POINT (rings+crosshair), SPOT (cone+arrow), AREA (window bar+beam+arrow) */
     for (int li = 0; li < light_cnt; li++) {
-        int b = light_off + li * 20;
+        int b = light_off + li * 24;
         vec2 lpos = vec2(wf(b + 0), wf(b + 1));
         float radius = max(wf(b + 2), 0.001);
         float inner = clamp(wf(b + 3), 0.0, radius * 0.99);
@@ -94,7 +94,13 @@ void main()
 
         vec2 dp = v_p - lpos;
         float d = length(dp);
-        if (d > radius + half_w + lw * 3.0)
+        uint gobo_word = word(b + 23);
+        int gobo_slot = int(gobo_word & 15u);
+        float gobo_str = wf(b + 17);
+        float gobo_off_x = (float((gobo_word >> 16) & 4095u) - 2047.0) * (128.0 / 2047.0);
+        float gobo_w = max(wf(b + 22), 0.25);
+        float max_reach = radius * max(1.0, gobo_w) + half_w + abs(gobo_off_x) + lw * 4.0;
+        if (d > max_reach)
             continue;
 
         float lmax = max(max(lcol.r, lcol.g), max(lcol.b, 0.01));
@@ -182,6 +188,36 @@ void main()
                         guide_over(out_p, mcol, 0.95);
                     if (d < max(lw * 1.6, 0.75))
                         guide_over(out_p, vec3(1.0), 1.0);
+                }
+            }
+
+            if (gobo_slot > 0 && gobo_str > 0.001) {
+                float gs = wf(b + 20);
+                float ge = wf(b + 21);
+                float gobo_ang = (float((gobo_word >> 4) & 4095u) - 2047.0) * (90.0 / 2047.0);
+                vec2 g_dir = emit_dir;
+                vec2 g_tang = tang;
+                if (abs(gobo_ang) >= 0.05) {
+                    float ar = gobo_ang * 0.01745329252;
+                    float ca = cos(ar);
+                    float sa = sin(ar);
+                    g_dir = emit_dir * ca + tang * sa;
+                    g_tang = vec2(-g_dir.y, g_dir.x);
+                }
+                vec2 g_rel = dp - tang * gobo_off_x;
+                float g_fwd = dot(g_rel, g_dir);
+                float g_lat = dot(g_rel, g_tang);
+                float s_dist = gs * radius;
+                float e_dist = ge * radius;
+                float tan_c = sin_cone / max(cos_cone, 0.08);
+                float patch_hw = ((lshape == 2 ? half_w : 2.5) + max(g_fwd, 0.0) * tan_c * 0.92) * gobo_w;
+                bool on_near = abs(g_fwd - s_dist) < lw * 1.1 && abs(g_lat) <= patch_hw + lw;
+                bool on_far  = abs(g_fwd - e_dist) < lw * 1.1 && abs(g_lat) <= patch_hw + lw;
+                bool on_side = g_fwd >= s_dist - lw && g_fwd <= e_dist + lw && abs(abs(g_lat) - patch_hw) < lw * 1.1;
+                if ((on_near || on_far) && fract((g_lat + 256.0) * 0.28) < 0.62) {
+                    guide_over(out_p, vec3(0.24, 0.96, 1.0), 0.86);
+                } else if (on_side && fract((g_fwd + 256.0) * 0.28) < 0.62) {
+                    guide_over(out_p, vec3(0.24, 0.96, 1.0), 0.86);
                 }
             }
         }

@@ -452,7 +452,7 @@ void main()
         vec2 dot_p = floor(base_p) + 0.5;
         float t15 = floor(time_sec * 15.0) / 15.0;
         for (int li = 0; li < light_cnt; li++) {
-            int b = light_off + li * 20;
+            int b = light_off + li * 24;
             uint lflags = word(b + 10);
             if ((lflags & 128u) == 0u)
                 continue;
@@ -646,7 +646,7 @@ void main()
         vec3 local_light = vec3(0.0);
         float env_carve = 0.0;
         for (int li = 0; li < light_cnt; li++) {
-            int b = light_off + li * 20;
+            int b = light_off + li * 24;
             vec2 lpos = vec2(wf(b + 0), wf(b + 1));
             float radius = max(wf(b + 2), 0.001);
             uint lflags = word(b + 10);
@@ -833,23 +833,30 @@ void main()
             /* Volumetric god-ray light shaft & floor/sprite gobo projection along SPOT/AREA beams. */
             vec3 lcol_eff = lcol;
             vec3 rim_lcol_eff = lcol;
+            float shaft_gobo = 0.0;
+            float surf_mask = is_sprite ? 0.55 : bg_detail;
+            bool has_gobo_2d = false;
+            vec3 g_tint = vec3(1.0);
+            float g_trans = 0.0;
+            float g_mask = 0.0;
             if (!rim_only && !rift_lens && lshape != 0) {
                 float shaft_str = clamp(wf(b + 9), 0.0, 1.0);
-                float shaft_gobo = clamp(wf(b + 17), 0.0, 1.0);
-                float surf_mask = is_sprite ? 0.55 : bg_detail;
-                if ((shaft_str > 0.001 && surf_mask > 0.001) || shaft_gobo > 0.001) {
+                shaft_gobo = clamp(wf(b + 17), 0.0, 1.0);
+                uint gobo_word = word(b + 23);
+                int gobo_slot = int(gobo_word & 15u);
+                bool mirror = (lflags & (1u << 28)) != 0u;
+                vec2 shaft_pos = (is_sprite && has_body_n)
+                               ? (pos - emit_dir * (body_v * 9.0))
+                               : pos;
+                if ((shaft_str > 0.001 && surf_mask > 0.001) || (shaft_gobo > 0.001 && gobo_slot == 0)) {
                     float shaft_con = float((lflags >> 9) & 31u) * (1.0 / 31.0);
                     float shaft_cnt = float((lflags >> 14) & 15u);
                     int prof_id = int((lflags >> 18) & 15u);
                     int sec_id = int((lflags >> 22) & 15u);
                     int motion = int((lflags >> 26) & 3u);
-                    bool mirror = (lflags & (1u << 28)) != 0u;
                     float blur_rate = clamp(wf(b + 16), 0.0, 1.0);
                     float uv_scale = max(wf(b + 18), 0.1);
                     float uv_offset = wf(b + 19);
-                    vec2 shaft_pos = (is_sprite && has_body_n)
-                                   ? (pos - emit_dir * (body_v * 9.0))
-                                   : pos;
                     vec3 sh_tint;
                     float sh_trans, sh_env, sh_air;
                     if (eval_shaft_field(shaft_pos, lpos, emit_dir, tang, lshape,
@@ -868,12 +875,30 @@ void main()
                                 env_carve = max(env_carve, clamp(carve_w, 0.0, 0.36));
                             }
                         }
-                        if (shaft_gobo > 0.001) {
+                        if (gobo_slot == 0 && shaft_gobo > 0.001) {
                             float g_depth = shaft_gobo * sh_env * (is_sprite ? 0.62 : 1.0);
                             lcol_eff = lcol * mix(vec3(1.0), sh_tint * mix(0.14, 1.15, sh_trans), g_depth);
                             rim_lcol_eff = lcol * mix(vec3(1.0), sh_tint * mix(0.18, 1.25, sh_trans),
                                                       shaft_gobo * sh_env * 0.85);
                         }
+                    }
+                }
+                if (gobo_slot > 0 && shaft_gobo > 0.001) {
+                    float gobo_start = wf(b + 20);
+                    float gobo_end = wf(b + 21);
+                    float gobo_width = wf(b + 22);
+                    float gobo_angle_deg = (float((gobo_word >> 4) & 4095u) - 2047.0) * (90.0 / 2047.0);
+                    float gobo_offset_x = (float((gobo_word >> 16) & 4095u) - 2047.0) * (128.0 / 2047.0);
+                    if (eval_gobo_patch(shaft_pos, lpos, emit_dir, tang, lshape,
+                                        half_w, cos_cone, radius, gobo_slot,
+                                        gobo_start, gobo_end, gobo_width,
+                                        gobo_angle_deg, gobo_offset_x, mirror,
+                                        g_tint, g_trans, g_mask)) {
+                        float g_depth = shaft_gobo * g_mask * (is_sprite ? 0.65 : 1.0);
+                        lcol_eff = lcol * mix(vec3(1.0), g_tint * mix(0.20, 1.35, g_trans), g_depth);
+                        rim_lcol_eff = lcol * mix(vec3(1.0), g_tint * mix(0.24, 1.35, g_trans),
+                                                  shaft_gobo * g_mask * 0.85);
+                        has_gobo_2d = true;
                     }
                 }
             }
@@ -983,6 +1008,10 @@ void main()
                 float flick = mix(1.0, clamp(shimmer, 0.75, 1.35), 0.40);
                 float stone_str = intensity * att * vis * flick * (0.30 + 0.78 * face);
                 emissive_add += lcol_eff * (bg_refl * stone_str * (0.45 + warmth_lift * 1.25));
+            }
+            if (has_gobo_2d && g_trans > 0.005 && surf_mask > 0.001) {
+                float g_surf = is_sprite ? 0.35 : (bg_detail * mix(0.42, 1.05, bg_refl));
+                emissive_add += lcol * g_tint * (g_trans * g_mask * shaft_gobo * intensity * vis * blk_vis * g_surf * 0.68);
             }
             float sh_reach = smoothstep(0.02, 0.30, att * intensity);
             shadow_floor *= (1.0 - pt_sh * sh_reach * 0.78);

@@ -9,7 +9,10 @@
 enum {
     SHAFT_BLUR_ROWS = 8,
     SHAFT_ATLAS_W   = NSHVC_SHAFT_PROFILE_WIDTH,
-    SHAFT_ATLAS_H   = NSHVC_SHAFT_PROFILES_MAX * SHAFT_BLUR_ROWS
+    SHAFT_ATLAS_H   = NSHVC_SHAFT_PROFILES_MAX * SHAFT_BLUR_ROWS,
+    GOBO_TILE       = NSHVC_GOBO_SIZE,
+    GOBO_GRID       = 4,
+    GOBO_ATLAS_DIM  = GOBO_TILE * GOBO_GRID
 };
 
 static uint32_t shaft_atlas_tex;
@@ -19,6 +22,13 @@ static uint32_t shaft_wrap_mask;
 static uint8_t  shaft_slot_valid[NSHVC_SHAFT_PROFILES_MAX];
 static uint8_t  shaft_slot_dirty[NSHVC_SHAFT_PROFILES_MAX];
 static uint8_t  shaft_slot_bgra[NSHVC_SHAFT_PROFILES_MAX][SHAFT_BLUR_ROWS * SHAFT_ATLAS_W * 4];
+
+static uint32_t gobo_atlas_tex;
+static uint8_t  gobo_atlas_created;
+static uint8_t  gobo_any_registered;
+static uint8_t  gobo_slot_valid[NSHVC_GOBOS_MAX];
+static uint8_t  gobo_slot_dirty[NSHVC_GOBOS_MAX];
+static uint8_t  gobo_slot_bgra[NSHVC_GOBOS_MAX][GOBO_TILE * GOBO_TILE * 4];
 
 static float clamp01f(float v)
 {
@@ -161,6 +171,91 @@ void nshvc_lighting_shaft_profile_set(uint8_t slot, const uint32_t *rgba, uint32
         shaft_wrap_mask &= ~(1u << slot);
 }
 
+void nshvc_lighting_gobo_set(uint8_t slot, const uint32_t *rgba, uint32_t width, uint32_t height, uint32_t flags)
+{
+    uint8_t *dst;
+    uint32_t x, y;
+    (void)flags;
+
+    if (slot == 0 || slot >= NSHVC_GOBOS_MAX || !rgba || width == 0 || height == 0)
+        return;
+
+    dst = gobo_slot_bgra[slot];
+    for (y = 0; y < GOBO_TILE; y++) {
+        float sy = (height == 1) ? 0.0f : (((float)y + 0.5f) * (float)height / (float)GOBO_TILE - 0.5f);
+        int y0, y1;
+        float ty;
+        if (sy < 0.0f) sy = 0.0f;
+        if (sy > (float)(height - 1)) sy = (float)(height - 1);
+        y0 = (int)floorf(sy);
+        ty = sy - (float)y0;
+        y1 = (y0 + 1 < (int)height) ? (y0 + 1) : y0;
+        for (x = 0; x < GOBO_TILE; x++) {
+            float sx = (width == 1) ? 0.0f : (((float)x + 0.5f) * (float)width / (float)GOBO_TILE - 0.5f);
+            int x0, x1;
+            float tx;
+            uint32_t p00, p10, p01, p11;
+            float w00, w10, w01, w11;
+            float a00, a10, a01, a11, a_out, wa;
+            float r_acc, g_acc, b_acc, r_out, g_out, b_out;
+            uint32_t off = (y * GOBO_TILE + x) * 4;
+
+            if (sx < 0.0f) sx = 0.0f;
+            if (sx > (float)(width - 1)) sx = (float)(width - 1);
+            x0 = (int)floorf(sx);
+            tx = sx - (float)x0;
+            x1 = (x0 + 1 < (int)width) ? (x0 + 1) : x0;
+
+            p00 = rgba[(uint32_t)y0 * width + (uint32_t)x0];
+            p10 = rgba[(uint32_t)y0 * width + (uint32_t)x1];
+            p01 = rgba[(uint32_t)y1 * width + (uint32_t)x0];
+            p11 = rgba[(uint32_t)y1 * width + (uint32_t)x1];
+
+            a00 = (float)((p00 >> 24) & 0xFFu) / 255.0f;
+            a10 = (float)((p10 >> 24) & 0xFFu) / 255.0f;
+            a01 = (float)((p01 >> 24) & 0xFFu) / 255.0f;
+            a11 = (float)((p11 >> 24) & 0xFFu) / 255.0f;
+
+            w00 = (1.0f - tx) * (1.0f - ty);
+            w10 = tx * (1.0f - ty);
+            w01 = (1.0f - tx) * ty;
+            w11 = tx * ty;
+
+            a_out = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
+            wa = a_out;
+            if (wa > 1e-5f) {
+                r_acc = w00 * a00 * (float)((p00 >> 16) & 0xFFu)
+                      + w10 * a10 * (float)((p10 >> 16) & 0xFFu)
+                      + w01 * a01 * (float)((p01 >> 16) & 0xFFu)
+                      + w11 * a11 * (float)((p11 >> 16) & 0xFFu);
+                g_acc = w00 * a00 * (float)((p00 >>  8) & 0xFFu)
+                      + w10 * a10 * (float)((p10 >>  8) & 0xFFu)
+                      + w01 * a01 * (float)((p01 >>  8) & 0xFFu)
+                      + w11 * a11 * (float)((p11 >>  8) & 0xFFu);
+                b_acc = w00 * a00 * (float)( p00        & 0xFFu)
+                      + w10 * a10 * (float)( p10        & 0xFFu)
+                      + w01 * a01 * (float)( p01        & 0xFFu)
+                      + w11 * a11 * (float)( p11        & 0xFFu);
+                r_out = (r_acc / wa) / 255.0f;
+                g_out = (g_acc / wa) / 255.0f;
+                b_out = (b_acc / wa) / 255.0f;
+            } else {
+                r_out = 1.0f;
+                g_out = 1.0f;
+                b_out = 1.0f;
+            }
+            dst[off + 0] = to_u8(b_out);
+            dst[off + 1] = to_u8(g_out);
+            dst[off + 2] = to_u8(r_out);
+            dst[off + 3] = to_u8(a_out);
+        }
+    }
+
+    gobo_slot_valid[slot] = 1;
+    gobo_slot_dirty[slot] = 1;
+    gobo_any_registered = 1;
+}
+
 static void pack_f(rr_frame *f, uint32_t at, float v)
 {
     memcpy(&f->data[at], &v, sizeof v);
@@ -194,10 +289,10 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
     int has_rift_lens = 0;
 
     if (L->light_count) {
-        light_off = eng_scene_data_words((size_t)L->light_count * 20);
+        light_off = eng_scene_data_words((size_t)L->light_count * 24);
         for (k = 0; k < L->light_count; k++) {
             const nshvc_point_light *pt = &L->lights[k];
-            uint32_t b = light_off + k * 20;
+            uint32_t b = light_off + k * 24;
             uint32_t shape = (pt->shape <= NSHVC_LIGHT_AREA) ? (uint32_t)pt->shape : 0u;
             float sc_raw = pt->shaft_contrast > 0.0f ? pt->shaft_contrast : 0.72f;
             if (sc_raw > 1.0f) sc_raw = 1.0f;
@@ -253,6 +348,32 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
             pack_f(f, b + 17, gobo);
             pack_f(f, b + 18, uv_scale);
             pack_f(f, b + 19, pt->shaft_uv_offset);
+            {
+                float gs = clamp01f(pt->gobo_start);
+                float ge = clamp01f(pt->gobo_end);
+                float gw = pt->gobo_width > 0.05f ? pt->gobo_width : 1.0f;
+                float ga = pt->gobo_angle;
+                float gox = pt->gobo_offset_x;
+                uint32_t gslot = (pt->gobo_profile < NSHVC_GOBOS_MAX && gobo_slot_valid[pt->gobo_profile])
+                               ? (uint32_t)pt->gobo_profile : 0u;
+                uint32_t ang_q, off_q;
+                if (gs > 0.98f) gs = 0.98f;
+                if (ge <= gs + 0.02f) ge = 1.0f;
+                if (gw < 0.25f) gw = 0.25f;
+                if (gw > 4.0f) gw = 4.0f;
+                if (ga < -90.0f) ga = -90.0f;
+                if (ga >  90.0f) ga =  90.0f;
+                if (gox < -128.0f) gox = -128.0f;
+                if (gox >  128.0f) gox =  128.0f;
+                ang_q = (uint32_t)((ga + 90.0f) * (4094.0f / 180.0f) + 0.5f);
+                off_q = (uint32_t)((gox + 128.0f) * (4094.0f / 256.0f) + 0.5f);
+                if (ang_q > 4094u) ang_q = 4094u;
+                if (off_q > 4094u) off_q = 4094u;
+                pack_f(f, b + 20, gs);
+                pack_f(f, b + 21, ge);
+                pack_f(f, b + 22, gw);
+                f->data[b + 23] = gslot | (ang_q << 4) | (off_q << 16);
+            }
         }
     }
     if (L->shadow_count) {
@@ -390,6 +511,28 @@ static void light2d_emit(rr_frame *f, const eng_picture *p,
             }
         }
         d->tex[1] = (int32_t)shaft_atlas_tex;
+    }
+    if (gobo_any_registered) {
+        if (!gobo_atlas_created) {
+            gobo_atlas_tex = eng_texture_id();
+            eng_texture_create(f, gobo_atlas_tex, GOBO_ATLAS_DIM, GOBO_ATLAS_DIM, RR_BGRA8, 0);
+            gobo_atlas_created = 1;
+            for (k = 1; k < NSHVC_GOBOS_MAX; k++) {
+                if (gobo_slot_valid[k])
+                    gobo_slot_dirty[k] = 1;
+            }
+        }
+        for (k = 1; k < NSHVC_GOBOS_MAX; k++) {
+            if (gobo_slot_valid[k] && gobo_slot_dirty[k]) {
+                uint32_t tx = (k & 3u) * GOBO_TILE;
+                uint32_t ty = (k >> 2) * GOBO_TILE;
+                uint8_t *out = eng_texture_write(f, gobo_atlas_tex, tx, ty,
+                                                 GOBO_TILE, GOBO_TILE, 4);
+                memcpy(out, gobo_slot_bgra[k], sizeof gobo_slot_bgra[k]);
+                gobo_slot_dirty[k] = 0;
+            }
+        }
+        d->tex[2] = (int32_t)gobo_atlas_tex;
     }
     d->tex[10] = who_tex;
 
