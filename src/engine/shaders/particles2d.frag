@@ -5,6 +5,7 @@
  *   additivity == 0.0 -> alpha blend (dust, spores)
  *   additivity == 1.0 -> pure additive glow (embers, fireflies, sparks) */
 #include "common.glsl"
+#include "scene_layers.glsl"
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec2 v_p;
@@ -34,9 +35,7 @@ void main()
                  ? clamp(ivec2(gl_FragCoord.xy), ivec2(0), sz - 1)
                  : clamp(ivec2(floor(v_p)), ivec2(0), sz - 1);
         float wa = texelFetch(taux, tp, 0).a;
-        int wid = int(floor(wa * 8.0 + 0.5)) - 1;
-        uint wbit = (wid >= 0 && wid < 6) ? (1u << uint(wid)) : 0u;
-        if ((wbit & lmask) == 0u)
+        if ((nshvc_visible_layer_bits(wa) & lmask) == 0u)
             discard;
     }
 

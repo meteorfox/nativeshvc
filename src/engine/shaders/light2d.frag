@@ -25,6 +25,7 @@
      f[6].x  : rim_strength, f[6].y : warmth_lift, f[6].zw : unit dir_x, dir_y toward sun/moon
      f[7].xyz: dir RGB, f[7].w : dir_intensity */
 #include "common.glsl"
+#include "scene_layers.glsl"
 layout(location = 0) in vec2 v_t;
 layout(location = 1) in vec2 v_p;
 layout(location = 0) out vec4 o;
@@ -55,24 +56,16 @@ vec3 sample_scene(ivec2 last, ivec2 shake_dot, vec2 step_px)
     return acc;
 }
 
-uint decode_who(float wa)
-{
-    int id = int(floor(wa * 8.0 + 0.5)) - 1;
-    return (id >= 0 && id < 6) ? (1u << uint(id)) : 0u;
-}
-
-uint layer_bit_at(ivec2 last, ivec2 dot_offset, vec2 step_px)
+float who_alpha_at(ivec2 last, ivec2 dot_offset, vec2 step_px)
 {
     ivec2 size = textureSize(taux, 0);
-    float wa;
     if (u.i[1].x != 0) {
         ivec2 p = clamp(ivec2(gl_FragCoord.xy + vec2(dot_offset) * step_px), ivec2(0), size - 1);
-        wa = texelFetch(taux, p, 0).a;
+        return texelFetch(taux, p, 0).a;
     } else {
         ivec2 p = clamp(ivec2(floor(v_t + vec2(dot_offset) * u.f[4].xy)), ivec2(0), size - 1);
-        wa = texelFetch(taux, p, 0).a;
+        return texelFetch(taux, p, 0).a;
     }
-    return decode_who(wa);
 }
 
 /* Samples scene colour at an arbitrary picture-dot coordinate `dot_pos` (used for emissive floor rune bloom). */
@@ -102,7 +95,7 @@ float sprite_mask_at(ivec2 last, vec2 dot_pos, vec2 step_px, uint rim_mask)
         ivec2 p = clamp(ivec2(floor(dot_pos * u.f[4].xy)), ivec2(0), size - 1);
         wa = texelFetch(taux, p, 0).a;
     }
-    return ((decode_who(wa) & rim_mask) != 0u) ? 1.0 : 0.0;
+    return ((nshvc_visible_layer_bits(wa) & rim_mask) != 0u) ? 1.0 : 0.0;
 }
 
 /* Detects engraved crimson/red rune pigments on floor sigil art (excluding dark blue stone & bronze bars). */
@@ -401,17 +394,19 @@ void main()
     vec2 base_p = v_p + vec2(shake_dot);
 
     vec3 col;
-    uint layer_bit;
+    float who_a;
     if (u.i[1].x != 0 && (u.i[3].w & 8) != 0) {
         ivec2 size = textureSize(tc0, 0);
         ivec2 p = clamp(ivec2(gl_FragCoord.xy + vec2(shake_dot) * step_px), ivec2(0), size - 1);
         vec4 sr = texelFetch(tc0, p, 0);
         col = sr.rgb;
-        layer_bit = decode_who(sr.a);
+        who_a = sr.a;
     } else {
         col = sample_scene(last, shake_dot, step_px);
-        layer_bit = layer_bit_at(last, shake_dot, step_px);
+        who_a = who_alpha_at(last, shake_dot, step_px);
     }
+    uint surface_bit = nshvc_surface_layer_bit(who_a);
+    uint visible_bits = nshvc_visible_layer_bits(who_a);
 
     int style = u.i[1].y;
     uint lit_mask = uint(u.i[1].z);
@@ -453,7 +448,7 @@ void main()
        or UI boxes, and never blurring texels. */
     vec3 rift_rim_add = vec3(0.0);
     float rift_rim_darken = 1.0;
-    if (has_rift_lens && !in_unlit_ui && (layer_bit & (1u | 2u | 32u)) != 0u) {
+    if (has_rift_lens && !in_unlit_ui && (visible_bits & (rim_mask | 4u)) == 0u && (surface_bit & (1u | 2u | 32u)) != 0u) {
         vec2 dot_p = floor(base_p) + 0.5;
         float t15 = floor(time_sec * 15.0) / 15.0;
         for (int li = 0; li < light_cnt; li++) {
@@ -482,8 +477,9 @@ void main()
             vec2 raw_off = (rdir * 0.78 - tdir * 0.60) * (env * wave * max_px);
             ivec2 idisp = ivec2(round(raw_off));
             if (idisp.x != 0 || idisp.y != 0) {
-                uint src_layer = layer_bit_at(last, idisp + shake_dot, step_px);
-                if ((src_layer & (1u | 2u | 32u)) != 0u) {
+                float src_a = who_alpha_at(last, idisp + shake_dot, step_px);
+                if ((nshvc_visible_layer_bits(src_a) & (rim_mask | 4u)) == 0u &&
+                    (nshvc_surface_layer_bit(src_a) & (1u | 2u | 32u)) != 0u) {
                     col = sample_scene_at(last, base_p + vec2(idisp), step_px);
                 }
             }
@@ -504,7 +500,7 @@ void main()
     }
 
     bool is_indoor_void = false;
-    if (mask_void && !in_unlit_ui && (layer_bit & lit_mask) != 0u && (layer_bit & rim_mask) == 0u) {
+    if (mask_void && !in_unlit_ui && (surface_bit & lit_mask) != 0u && (visible_bits & rim_mask) == 0u) {
         float vmax = max(col.r, max(col.g, col.b));
         if (vmax < 0.004) {
             is_indoor_void = true;
@@ -519,15 +515,15 @@ void main()
         }
     }
 
-    if (!in_unlit_ui && !is_indoor_void && (layer_bit & lit_mask) != 0u) {
-        bool is_sprite = (layer_bit & rim_mask) != 0u;
+    if (!in_unlit_ui && !is_indoor_void && ((surface_bit | visible_bits) & lit_mask) != 0u) {
+        bool is_sprite = (visible_bits & rim_mask) != 0u;
         vec3 lin = pow(max(col, vec3(0.0)), vec3(2.2));
         vec3 total_light = u.f[5].xyz;
         vec3 glow_add = vec3(0.0);
         vec3 rim_add = vec3(0.0);
         vec3 emissive_add = vec3(0.0);
 
-        bool recv_shadow = shadow_cnt > 0 && (layer_bit & shadow_mask) != 0u;
+        bool recv_shadow = shadow_cnt > 0 && (surface_bit & shadow_mask) != 0u;
 
         /* Background architectural surface detail & 2D carved relief normal (zero on flat dark void).
            Neighbor gradient fetches are computed lazily only when a local light reaches this pixel. */
@@ -558,14 +554,14 @@ void main()
             float outside = 0.0;
             for (int k = 0; k < 8; k++) {
                 float w = (k < 4) ? 1.0 : 0.707;
-                if (layer_bit_at(last, offs[k] + shake_dot, step_px) != layer_bit) {
+                if ((nshvc_visible_layer_bits(who_alpha_at(last, offs[k] + shake_dot, step_px)) & rim_mask) == 0u) {
                     grad += vec2(offs[k]) * w;
                     outside += w;
                 }
             }
             if (outside < 0.01 && style == 0) {
                 for (int k = 0; k < 4; k++) {
-                    if (layer_bit_at(last, offs[k] * 2 + shake_dot, step_px) != layer_bit) {
+                    if ((nshvc_visible_layer_bits(who_alpha_at(last, offs[k] * 2 + shake_dot, step_px)) & rim_mask) == 0u) {
                         grad += vec2(offs[k]) * 0.45;
                         outside += 0.45;
                     }
@@ -607,7 +603,7 @@ void main()
 
         /* 0. Overworld Drifting Cloud Shadows (on terrain + grounded sprites; never BG3 clouds) */
         float cloud_mask = 0.0;
-        if (cloud_shadow_amt > 0.001 && (layer_bit & (shadow_mask | rim_mask)) != 0u) {
+        if (cloud_shadow_amt > 0.001 && ((surface_bit & shadow_mask) != 0u || is_sprite)) {
             cloud_mask = eval_cloud_shadow(pos + cloud_offset);
         }
 
@@ -665,7 +661,7 @@ void main()
                 continue;
             if (rim_only && (!is_sprite || rim_edge <= 0.01))
                 continue;
-            if (rift_lens && (layer_bit & 4u) != 0u)
+            if (rift_lens && (visible_bits & 4u) != 0u)
                 continue;
             if (!floor_up && !sigil_glow && lshape != 2) {
                 vec2 dl = lpos - pos;
@@ -1044,7 +1040,7 @@ void main()
         }
 
         /* World-space swaying dappled canopy lighting (komorebi) on forest terrain & grounded sprites */
-        if ((layer_bit & (shadow_mask | rim_mask)) != 0u) {
+        if ((surface_bit & shadow_mask) != 0u || is_sprite) {
             float canopy_dapple_amt = clamp(intBitsToFloat(u.i[6].w), 0.0, 1.0);
             float dapple_w = canopy_dapple_amt * (is_sprite ? 1.0 : bg_detail);
             if (dapple_w > 0.001) {
@@ -1057,7 +1053,7 @@ void main()
         }
 
         /* Classic 16-bit 2-frame stepped specular glints on sunlit water & shorelines (dimmed under clouds) */
-        if (water_shimmer_amt > 0.001 && !is_sprite && (layer_bit & shadow_mask) != 0u) {
+        if (water_shimmer_amt > 0.001 && !is_sprite && (surface_bit & shadow_mask) != 0u) {
             float sun_open = clamp(1.0 - cloud_mask * cloud_shadow_amt * 2.20, 0.06, 1.0);
             vec2 glint = eval_water_glint(last, col, floor(base_p) + 0.5, map_offset, step_px,
                                           time_sec, sun_open, water_shimmer_amt);
