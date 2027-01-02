@@ -79,15 +79,15 @@ void main()
 
     /* 3. Local lights: POINT (rings+crosshair), SPOT (cone+arrow), AREA (window bar+beam+arrow) */
     for (int li = 0; li < light_cnt; li++) {
-        int b = light_off + li * 16;
+        int b = light_off + li * 20;
         vec2 lpos = vec2(wf(b + 0), wf(b + 1));
         float radius = max(wf(b + 2), 0.001);
         float inner = clamp(wf(b + 3), 0.0, radius * 0.99);
         vec3 lcol = vec3(wf(b + 4), wf(b + 5), wf(b + 6));
-        int lflags = int(floor(wf(b + 10) + 0.5));
-        if ((lflags & (2 | 64)) != 0)
+        uint lflags = word(b + 10);
+        if ((lflags & (2u | 64u)) != 0u)
             continue;
-        int lshape = (lflags >> 4) & 3;
+        int lshape = int((lflags >> 4) & 3u);
         vec2 emit_dir = vec2(wf(b + 12), wf(b + 13));
         float cos_cone = clamp(wf(b + 14), 0.02, 0.996);
         float half_w = max(wf(b + 15), 0.0);

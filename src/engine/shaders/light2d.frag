@@ -14,11 +14,12 @@
      i[2].y  : light_offset (word index in data.w), i[2].z : light_count
      i[2].w  : shadow_offset,                       i[3].x : shadow_count
      i[3].yz : presentation-only integer dot shake offset (shake_x, shake_y)
-     i[3].w  : flags: bit 0 = dir_casts_shadows, bit 1 = debug_guides overlay
+     i[3].w  : flags: bit 0 = dir_casts_shadows, bit 1 = debug_guides overlay, bit 2 = has_rift_lens,
+               bit 3 = scene_tex == who_tex, bit 4 = mask_void (indoor exterior void masking)
      i[4].xyz: shadow_softness, body_shade, contact_ao (fixed-point * 1000)
      i[5].xyzw: float bits for cloud_shadow, cloud_offset_x, cloud_offset_y, water_shimmer
      i[6].xyzw: float bits for map_offset_x, map_offset_y, time_sec, canopy_dapple
-     i[7].xy  : blocker_offset (word index in data.w), blocker_count
+     i[7].xyz : blocker_offset (word index in data.w), blocker_count, shaft_wrap_mask
      f[4].z  : dir_shadow_scale, f[4].w : shadow_length multiplier
      f[5].xyz: ambient RGB, f[5].w : screen_bright (0..1)
      f[6].x  : rim_strength, f[6].y : warmth_lift, f[6].zw : unit dir_x, dir_y toward sun/moon
@@ -422,6 +423,8 @@ void main()
     int shadow_cnt = u.i[3].x;
     bool dir_casts = (u.i[3].w & 1) != 0;
     bool has_rift_lens = (u.i[3].w & 4) != 0;
+    bool mask_void = (u.i[3].w & 16) != 0;
+    uint shaft_wrap_mask = uint(u.i[7].z);
 
     float shadow_softness = clamp(float(u.i[4].x) * 0.001, 0.0, 1.0);
     float body_shade = clamp(float(u.i[4].y) * 0.001, 0.0, 1.0);
@@ -454,9 +457,9 @@ void main()
         vec2 dot_p = floor(base_p) + 0.5;
         float t15 = floor(time_sec * 15.0) / 15.0;
         for (int li = 0; li < light_cnt; li++) {
-            int b = light_off + li * 16;
-            int lflags = int(floor(wf(b + 10) + 0.5));
-            if ((lflags & 128) == 0)
+            int b = light_off + li * 20;
+            uint lflags = word(b + 10);
+            if ((lflags & 128u) == 0u)
                 continue;
             vec2 lpos = vec2(wf(b + 0), wf(b + 1));
             float radius = max(wf(b + 2), 0.001);
@@ -501,9 +504,11 @@ void main()
     }
 
     bool is_indoor_void = false;
-    if (!in_unlit_ui && (layer_bit & lit_mask) != 0u && (lit_mask & 32u) == 0u && (layer_bit & rim_mask) == 0u) {
+    if (mask_void && !in_unlit_ui && (layer_bit & lit_mask) != 0u && (layer_bit & rim_mask) == 0u) {
         float vmax = max(col.r, max(col.g, col.b));
-        if (vmax < 0.115) {
+        if (vmax < 0.004) {
+            is_indoor_void = true;
+        } else if (vmax < 0.115) {
             vec3 c0 = sample_scene_at(last, pos + vec2( 1.0,  0.0), step_px);
             vec3 c1 = sample_scene_at(last, pos + vec2(-1.0,  0.0), step_px);
             vec3 c2 = sample_scene_at(last, pos + vec2( 0.0,  1.0), step_px);
@@ -641,18 +646,21 @@ void main()
         }
 
         /* 2. Local Lights: POINT (radial), SPOT (directional cone), and AREA (wide window/panel) */
+        vec3 env_light = total_light;
+        vec3 local_light = vec3(0.0);
+        float env_carve = 0.0;
         for (int li = 0; li < light_cnt; li++) {
-            int b = light_off + li * 16;
+            int b = light_off + li * 20;
             vec2 lpos = vec2(wf(b + 0), wf(b + 1));
             float radius = max(wf(b + 2), 0.001);
-            int lflags = int(floor(wf(b + 10) + 0.5));
-            int lshape = (lflags >> 4) & 3;
-            bool floor_up = (lflags & 1) != 0;
-            bool sigil_glow = (lflags & 4) != 0;
-            bool bg_only = (lflags & 8) != 0;
-            bool rim_only = (lflags & 64) != 0;
-            bool rift_lens = (lflags & 128) != 0;
-            bool casts = (lflags & 256) != 0;
+            uint lflags = word(b + 10);
+            int lshape = int((lflags >> 4) & 3u);
+            bool floor_up = (lflags & 1u) != 0u;
+            bool sigil_glow = (lflags & 4u) != 0u;
+            bool bg_only = (lflags & 8u) != 0u;
+            bool rim_only = (lflags & 64u) != 0u;
+            bool rift_lens = (lflags & 128u) != 0u;
+            bool casts = (lflags & 256u) != 0u;
             if (bg_only && is_sprite)
                 continue;
             if (rim_only && (!is_sprite || rim_edge <= 0.01))
@@ -714,13 +722,13 @@ void main()
                     /* Crisp LED filament core + soft radiating accent halo */
                     emissive_add += (hot_led * (core * 1.25) + lcol * (bleed * 0.92)) * str;
                     /* Localized colored LED bounce onto immediately adjacent stone bevels */
-                    total_light += lcol * (bleed * 0.65 * str);
+                    local_light += lcol * (bleed * 0.65 * str);
                 } else if (floor_up && re < 1.05) {
                     /* Subtle upward LED floor accent bounce on boots / lower cloak hem only */
                     float sprite_env = 1.0 - smoothstep(0.75, 1.05, re);
                     float foot_w = has_body_n ? pow(1.0 - smoothstep(0.0, 0.58, body_v), 1.45) : 0.25;
                     float acc = intensity * 0.28 * sig_pulse * sprite_env * foot_w;
-                    total_light += lcol * acc;
+                    local_light += lcol * acc;
                     if (rim_edge > 0.01) {
                         float bot_face = max(rim_normal.y, 0.0);
                         rim_add += mix(lcol, vec3(1.0, 0.75, 0.86), 0.25) * (bot_face * acc * rim_strength * rim_edge * 0.95);
@@ -826,18 +834,50 @@ void main()
             float t = clamp((d - inner) / max(radius - inner, 0.001), 0.0, 1.0);
             float att = pow(1.0 - t * t, falloff) * shape_mask * blk_vis;
 
-            /* Volumetric god-ray light shaft along SPOT/AREA beams (clipped by wall blockers & room void). */
-            if (!rim_only && !rift_lens) {
+            /* Volumetric god-ray light shaft & floor/sprite gobo projection along SPOT/AREA beams. */
+            vec3 lcol_eff = lcol;
+            vec3 rim_lcol_eff = lcol;
+            if (!rim_only && !rift_lens && lshape != 0) {
                 float shaft_str = clamp(wf(b + 9), 0.0, 1.0);
+                float shaft_gobo = clamp(wf(b + 17), 0.0, 1.0);
                 float surf_mask = is_sprite ? 0.55 : bg_detail;
-                if (shaft_str > 0.001 && surf_mask > 0.001) {
-                    float shaft_con = float((lflags >> 9) & 31) * (1.0 / 31.0);
-                    float shaft_cnt = float((lflags >> 14) & 15);
-                    float sh_amt = eval_volumetric_shaft(pos, lpos, emit_dir, tang, lshape,
-                                                         half_w, cos_cone, radius, shaft_str,
-                                                         shaft_con, shaft_cnt, time_sec, style);
-                    if (sh_amt > 0.001) {
-                        glow_add += lcol * (intensity * sh_amt * blk_vis * surf_mask);
+                if ((shaft_str > 0.001 && surf_mask > 0.001) || shaft_gobo > 0.001) {
+                    float shaft_con = float((lflags >> 9) & 31u) * (1.0 / 31.0);
+                    float shaft_cnt = float((lflags >> 14) & 15u);
+                    int prof_id = int((lflags >> 18) & 15u);
+                    int sec_id = int((lflags >> 22) & 15u);
+                    int motion = int((lflags >> 26) & 3u);
+                    bool mirror = (lflags & (1u << 28)) != 0u;
+                    float blur_rate = clamp(wf(b + 16), 0.0, 1.0);
+                    float uv_scale = max(wf(b + 18), 0.1);
+                    float uv_offset = wf(b + 19);
+                    vec2 shaft_pos = (is_sprite && has_body_n)
+                                   ? (pos - emit_dir * (body_v * 9.0))
+                                   : pos;
+                    vec3 sh_tint;
+                    float sh_trans, sh_env, sh_air;
+                    if (eval_shaft_field(shaft_pos, lpos, emit_dir, tang, lshape,
+                                         half_w, cos_cone, radius, shaft_str,
+                                         shaft_con, shaft_cnt, prof_id, sec_id,
+                                         motion, mirror, blur_rate, uv_scale, uv_offset,
+                                         shaft_wrap_mask, time_sec, style,
+                                         sh_tint, sh_trans, sh_env, sh_air)) {
+                        if (shaft_str > 0.001 && surf_mask > 0.001) {
+                            glow_add += lcol * mix(vec3(1.0), sh_tint, 0.85)
+                                      * (intensity * sh_air * blk_vis * surf_mask);
+                            if (prof_id > 0) {
+                                float carve_w = (1.0 - sh_trans) * shaft_con * shaft_str
+                                              * sh_env * blk_vis * surf_mask
+                                              * (is_sprite ? 0.22 : 0.36);
+                                env_carve = max(env_carve, clamp(carve_w, 0.0, 0.36));
+                            }
+                        }
+                        if (shaft_gobo > 0.001) {
+                            float g_depth = shaft_gobo * sh_env * (is_sprite ? 0.62 : 1.0);
+                            lcol_eff = lcol * mix(vec3(1.0), sh_tint * mix(0.14, 1.15, sh_trans), g_depth);
+                            rim_lcol_eff = lcol * mix(vec3(1.0), sh_tint * mix(0.18, 1.25, sh_trans),
+                                                      shaft_gobo * sh_env * 0.85);
+                        }
                     }
                 }
             }
@@ -921,10 +961,10 @@ void main()
                 }
             }
 
-            total_light += lcol * (intensity * att * vis * shade);
+            local_light += lcol_eff * (intensity * att * vis * shade);
             float haze_att = is_sprite ? (att * att * att) : (att * att * att * mix(att * att, 1.0, bg_detail));
             if (!rift_lens) {
-                glow_add += lcol * (intensity * haze_att * vis * warmth_lift * 0.12);
+                glow_add += lcol_eff * (intensity * haze_att * vis * warmth_lift * 0.12);
             }
             /* Albedo-neutral carved stone reflection for local lights (e.g. warm altar fire kissing cold
                blue-slate stone pillars facing the statue without fogging up empty black void). */
@@ -946,7 +986,7 @@ void main()
                 float face = clamp(dot(bg_normal, ldir), 0.0, 1.0) * bg_edge;
                 float flick = mix(1.0, clamp(shimmer, 0.75, 1.35), 0.40);
                 float stone_str = intensity * att * vis * flick * (0.30 + 0.78 * face);
-                emissive_add += lcol * (bg_refl * stone_str * (0.45 + warmth_lift * 1.25));
+                emissive_add += lcol_eff * (bg_refl * stone_str * (0.45 + warmth_lift * 1.25));
             }
             float sh_reach = smoothstep(0.02, 0.30, att * intensity);
             shadow_floor *= (1.0 - pt_sh * sh_reach * 0.78);
@@ -965,10 +1005,11 @@ void main()
                 if (floor_up && has_body_n) {
                     rim_mod *= mix(1.65, 0.35, smoothstep(0.08, 0.90, body_v));
                 }
-                vec3 rim_col = mix(lcol, vec3(1.0), clamp(flick_delta * 0.42 + (floor_up ? 0.22 : 0.0), 0.0, 0.58));
+                vec3 rim_col = mix(rim_lcol_eff, vec3(1.0), clamp(flick_delta * 0.42 + (floor_up ? 0.22 : 0.0), 0.0, 0.58));
                 rim_add += rim_col * (facing * intensity * att * rim_strength * rim_edge * 0.72 * rim_mod);
             }
         }
+        total_light = env_light * mix(vec3(1.0), vec3(0.66, 0.73, 0.85), env_carve) + local_light;
 
         /* Subtle grounded contact occlusion directly beneath shadow casters */
         if (recv_shadow) {
